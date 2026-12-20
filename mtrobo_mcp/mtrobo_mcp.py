@@ -41,6 +41,8 @@ ODOM_MAX_AGE = 0.5                                              # s: /odom (EKF)
 RAW_MAX_AGE = 0.5                                               # s: /odom/unfiltered older = agent / ESP32 down
 LOW_BATTERY = 20                                                # %: get_status ready false below this
 RATE = 20.0                                                     # Hz control loop
+HEADING_K = 2.5                                                 # move: rad/s of correction per rad of heading error
+HEADING_MAX_W = 0.4                                             # move: rad/s cap on that correction
 
 R: rb.Robot = None                                              # set in main()
 busy = None                                                     # name of the running motion, or None
@@ -97,34 +99,36 @@ async def settle():
 
 
 async def run_motion(name: str, target: float, timeout: float, progress, command):
-    """shared loop: progress(start, now) -> done so far (signed); command(remaining) -> (v, w).
-    The caller holds the motion slot; it is released here."""
+    """shared loop: progress(start, now) -> done so far (signed); command(remaining, start, now) -> (v, w).
+    Returns (ok, reason, done, start pose, last pose). The caller holds the motion slot; it is released here."""
     global busy
     my_stop = stop_seq
     t0 = time.monotonic()
     start = R.odom_now()
+    o = start
     done = 0.0
     try:
         while True:
             await asyncio.sleep(1.0 / RATE)
             if stop_seq != my_stop:
-                return False, "ถูกสั่งหยุด (stop)", done
+                return False, "ถูกสั่งหยุด (stop)", done, start, o
             raw = R.raw_age()
             if raw is None or raw > RAW_MAX_AGE:
                 R.halt()
-                return False, "ขาดข้อมูลจาก ESP32 ระหว่างเคลื่อนที่ (micro-ROS agent หรือ ESP32 อาจหลุด) สั่งหยุดแล้ว", done
-            o = R.odom_now()
-            if o is None or o[0] > ODOM_MAX_AGE:
+                return False, "ขาดข้อมูลจาก ESP32 ระหว่างเคลื่อนที่ (micro-ROS agent หรือ ESP32 อาจหลุด) สั่งหยุดแล้ว", done, start, o
+            now = R.odom_now()
+            if now is None or now[0] > ODOM_MAX_AGE:
                 R.halt()
-                return False, "ขาดข้อมูล /odom ระหว่างเคลื่อนที่ (EKF อาจไม่ทำงาน) หยุดหุ่นแล้ว", done
+                return False, "ขาดข้อมูล /odom ระหว่างเคลื่อนที่ (EKF อาจไม่ทำงาน) หยุดหุ่นแล้ว", done, start, o
+            o = now
             done = progress(start, o)
             remaining = target - done
             if abs(remaining) <= (DIST_TOL if name == "move" else ANG_TOL) or remaining * target < 0:
-                return True, "", done
+                return True, "", done, start, o
             if time.monotonic() - t0 > timeout:
                 R.halt()
-                return False, f"หมดเวลา {timeout:.0f} วินาที ยังไปไม่ถึง หยุดหุ่นแล้ว", done
-            R.drive(*command(remaining))
+                return False, f"หมดเวลา {timeout:.0f} วินาที ยังไปไม่ถึง หยุดหุ่นแล้ว", done, start, o
+            R.drive(*command(remaining, start, o))
     finally:
         R.halt()          # before any await: also runs when the client disconnects and the call is cancelled
         await settle()
@@ -153,8 +157,10 @@ server = MCPServer(
 
 @server.tool(description=(
     "Drive straight forward (positive) or backward (negative) by distance_m metres, -2..2, measured with "
-    "wheel/IMU odometry. Returns when done (ok true) or when stopped, timed out after 30 s, or odometry was lost "
-    "(ok false). Speed is capped at 0.2 m/s. Fails if another motion or a Nav2 goal is running."))
+    "wheel/IMU odometry, holding the start heading. Returns when done (ok true) or when stopped, timed out after "
+    "30 s, or odometry was lost (ok false). Speed is capped at 0.2 m/s. Fails if another motion or a Nav2 goal is "
+    "running. result.heading_change_deg and result.lateral_m report how far the robot turned and drifted sideways "
+    "(odometry, + = left)."))
 async def move(distance_m: float) -> dict:
     p = {"distance_m": distance_m}
     bad = check_number(distance_m, -2.0, 2.0, "distance_m")
@@ -176,12 +182,17 @@ async def move(distance_m: float) -> dict:
     def progress(s, o):   # distance along the start heading (signed)
         return (o[1] - s[1]) * math.cos(s[3]) + (o[2] - s[2]) * math.sin(s[3])
 
-    def command(rem):
+    def command(rem, s, o):
         v = max(MIN_LIN, min(MAX_LIN, 1.2 * abs(rem)))
-        return math.copysign(v, rem), 0.0
+        # heading hold: turn back toward the start yaw (EKF yaw = wheels + IMU); the yaw rate of a differential
+        # drive does not depend on the sign of v, so the same correction works backward
+        w = max(-HEADING_MAX_W, min(HEADING_MAX_W, HEADING_K * rb.wrap(s[3] - o[3])))
+        return math.copysign(v, rem), w
 
-    ok, why, done = await run_motion("move", distance_m, MOVE_TIMEOUT, progress, command)
-    out = {"distance_m": round(done, 3), "requested_m": distance_m}
+    ok, why, done, s, o = await run_motion("move", distance_m, MOVE_TIMEOUT, progress, command)
+    lateral = -(o[1] - s[1]) * math.sin(s[3]) + (o[2] - s[2]) * math.cos(s[3])   # + = left of the start line
+    out = {"distance_m": round(done, 3), "requested_m": distance_m,
+           "heading_change_deg": round(math.degrees(rb.wrap(o[3] - s[3])), 1), "lateral_m": round(lateral, 3)}
     return logged("move", p, res(ok, why or f"เคลื่อนที่ {done:.2f} m แล้ว", **out))
 
 
@@ -215,11 +226,11 @@ async def turn(angle_deg: float) -> dict:
         acc["last"] = o[3]
         return acc["sum"]
 
-    def command(rem):
+    def command(rem, _s, _o):
         w = max(MIN_ANG, min(MAX_ANG, 1.5 * abs(rem)))
         return 0.0, math.copysign(w, rem)
 
-    ok, why, done = await run_motion("turn", target, TURN_TIMEOUT, progress, command)
+    ok, why, done, _s, _o = await run_motion("turn", target, TURN_TIMEOUT, progress, command)
     deg = math.degrees(done)
     out = {"angle_deg": round(deg, 1), "requested_deg": angle_deg}
     return logged("turn", p, res(ok, why or f"หมุน {deg:.0f} องศาแล้ว", **out))
