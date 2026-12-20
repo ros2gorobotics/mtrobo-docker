@@ -9,6 +9,9 @@ services:
       - "9999:9999/udp"   # UDP lidar
       - "9090:9090"       # rosbridge (หน้าเว็บ MTRobo)
       - "9092:9092"       # สถานะเครื่องหุ่นให้หน้าเว็บ: GET /status (อ่านอย่างเดียว)
+      # MCP ให้ LLM agent สั่งหุ่น (service mcp ข้างล่าง, ปิดอยู่ถ้าไม่ได้เปิด profile mcp)
+      # เปิดเฉพาะ IP ที่ตั้งใน MTROBO_MCP_BIND (ค่าเริ่มต้น 127.0.0.1 = เครื่องนี้เท่านั้น) ห้ามเปิดออกอินเทอร์เน็ต
+      - "${MTROBO_MCP_BIND:-127.0.0.1}:8000:8000"
     ipc: host
 
     environment:
@@ -86,4 +89,24 @@ services:
       - ./maps:/home/ros/maps:ro
       - ./mapread:/mapread:ro
     command: ["python3", "/mapread/map_reader.py"]
+    restart: unless-stopped
+
+  # MCP server ให้ LLM agent สั่งหุ่น: move / turn / stop / get_status (ใบงาน 2026-12-20 ข้อ ①, contract ยังเป็นร่าง)
+  # ปิดไว้เป็นค่าเริ่มต้น: ไม่ build ไม่รัน จนกว่าจะใส่ COMPOSE_PROFILES=mcp ใน .env ดูหัวข้อ "LLM agent (MCP)" ใน README
+  # ใช้เครือข่ายเดียวกับ container mtrobo: พอร์ต 8000 ประกาศไว้ที่ service mtrobo และอ่าน :9092/status ทาง 127.0.0.1
+  mcp:
+    profiles: ["mcp"]
+    build: ./mtrobo_mcp
+    image: mtrobo-mcp:latest
+    container_name: mtrobo_mcp
+    network_mode: "service:mtrobo"
+    depends_on:
+      - mtrobo
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      FASTDDS_BUILTIN_TRANSPORTS: UDPv4     # ไม่ใช้ shared memory ข้าม container
+      MTROBO_MCP_BIND: ${MTROBO_MCP_BIND:-127.0.0.1}
+      MTROBO_MCP_ALLOWED_HOSTS: ${MTROBO_MCP_ALLOWED_HOSTS:-}
+      MTROBO_MCP_MAX_LIN: ${MTROBO_MCP_MAX_LIN:-0.2}   # m/s ตั้งได้ต่ำกว่า 0.2 เท่านั้น
+      MTROBO_MCP_MAX_ANG: ${MTROBO_MCP_MAX_ANG:-0.8}   # rad/s ตั้งได้ต่ำกว่า 0.8 เท่านั้น
     restart: unless-stopped
