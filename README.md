@@ -279,7 +279,9 @@ ros2 run tf2_ros tf2_echo base_link camera_link
 **ความปลอดภัย** (จนกว่า hub ของห้องเรียนจะพร้อม)
 - ความเร็วไม่เกิน 0.2 m/s และ 0.8 rad/s
 - ทำได้ทีละคำสั่ง ถ้ามีคำสั่งเคลื่อนที่ค้างอยู่ คำสั่งใหม่จะได้ `ok:false` ยกเว้น `stop`
-- ไม่ขยับถ้า Nav2 กำลังนำทาง, micro-ROS agent ไม่ทำงาน หรือ `/odom` ค้าง ถ้า `/odom` หายระหว่างเคลื่อนที่ หุ่นจะหยุดเองและตอบ `ok:false`
+- ไม่ขยับถ้า Nav2 กำลังนำทาง, micro-ROS agent ไม่ทำงาน หรือไม่มีข้อมูลจาก ESP32 (`/odom/unfiltered`) ถ้าข้อมูลจาก ESP32 หายระหว่างเคลื่อนที่
+  จะสั่งหยุดและตอบ `ok:false` (ดู `/odom` อย่างเดียวไม่พอ เพราะ EKF ยังส่ง `/odom` ต่อแม้ agent หยุดแล้ว)
+- `get_status` ตอบ `ready: false` เมื่อแบตเตอรี่ต่ำกว่า 20%
 - ไม่มีเครื่องมือสั่ง shell แก้ไฟล์ หรือแก้พารามิเตอร์ และไม่ใช้ `docker.sock`
 
 **เปิดใช้งาน:** เพิ่มใน `.env`
@@ -292,6 +294,19 @@ MTROBO_MCP_BIND=127.0.0.1         # agent อยู่บนเครื่อ�
 
 > ⚠️ **ห้ามเปิดพอร์ต 8000 ออกอินเทอร์เน็ต** (ห้าม port forward ที่ router และห้ามใช้ tunnel สาธารณะ) ใครต่อพอร์ตนี้ได้ก็สั่งหุ่นได้
 > ถ้า agent อยู่เครื่องอื่นใน LAN (เช่น VMware) ให้ตั้ง `MTROBO_MCP_BIND` เป็น IP ของเครื่องนี้ แล้วเปิด Firewall พอร์ต 8000 เฉพาะเครือข่าย Private
+
+> ⚠️ **`MTROBO_MCP_BIND` ต้องเป็น IP ที่เครื่องนี้มีอยู่จริง** (ดูด้วย `ipconfig`) ถ้าตั้งเป็น IP ที่เครื่องไม่มี
+> container **`mtrobo` ทั้งตัวจะเปิดไม่ขึ้น** (พอร์ต 8000 ประกาศไว้ที่ `mtrobo`) แม้จะไม่ได้เปิด MCP ก็ตาม
+> `docker compose up` จะขึ้น error ประมาณ `cannot assign requested address` ให้แก้ IP ใน `.env` หรือลบบรรทัดนี้ออก (กลับไปใช้ 127.0.0.1)
+> แล้วรัน `docker compose up -d` ใหม่ ควรจอง IP ของเครื่องนี้ที่ router (DHCP reservation) ไม่อย่างนั้น IP เปลี่ยนเมื่อไรก็จะเกิดปัญหานี้
+
+> ⚠️ **รีสตาร์ท `mtrobo` แล้วต้องรีสตาร์ท `mtrobo_mcp` ด้วย** เพราะ `mtrobo_mcp` ใช้เครือข่ายของ container `mtrobo`
+> พอ `mtrobo` เริ่มใหม่ `mtrobo_mcp` จะหลุดจากเครือข่ายและ agent จะต่อพอร์ต 8000 ไม่ได้
+> ```powershell
+> docker restart mtrobo
+> docker restart mtrobo_mcp
+> ```
+> หรือใช้ `docker compose up -d` (ถ้ามีการสร้าง `mtrobo` ใหม่ compose จะสร้าง `mtrobo_mcp` ใหม่ให้ด้วย)
 
 **ตรวจ**
 ```powershell

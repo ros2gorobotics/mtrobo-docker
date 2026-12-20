@@ -1,6 +1,7 @@
 """ROS 2 side of mtrobo_mcp: what the MCP tools read and the only things they command.
 
-Reads   /odom (nav_msgs/Odometry, EKF), /battery (sensor_msgs/BatteryState, ESP32), /mtrobo/mode (std_msgs/String JSON,
+Reads   /odom (nav_msgs/Odometry, EKF: distance and heading), /odom/unfiltered (the ESP32's raw odometry: is the
+        robot link alive? the EKF keeps publishing /odom at 20 Hz after the micro-ROS agent stops), /battery (sensor_msgs/BatteryState, ESP32), /mtrobo/mode (std_msgs/String JSON,
         mtrobo_manager), the Nav2 action status topics, and GET http://127.0.0.1:<status port>/status (status_server).
 Writes  /cmd_vel (geometry_msgs/Twist) while a move / turn runs and on stop; Nav2 cancel-all requests on stop;
         /mtrobo/route/cancel on stop.
@@ -48,6 +49,7 @@ class Robot(Node):
         self.status_url = env("MTROBO_MCP_STATUS_URL", "http://127.0.0.1:9092/status")
         self.lock = threading.Lock()
         self.odom = None          # (monotonic time, x, y, yaw)
+        self.raw_t = None         # monotonic time of the last raw ESP32 odometry
         self.battery = None       # (monotonic time, BatteryState)
         self.mode = None          # (monotonic time, dict from /mtrobo/mode)
         self.nav_active = {}      # action name -> bool (a goal is accepted / executing / canceling)
@@ -56,6 +58,8 @@ class Robot(Node):
         self.route_cancel_pub = self.create_publisher(String, "/mtrobo/route/cancel", 10)
         # best effort subscriptions also match reliable publishers
         self.create_subscription(Odometry, env("MTROBO_MCP_ODOM", "/odom"), self.on_odom, qos_profile_sensor_data)
+        self.create_subscription(Odometry, env("MTROBO_MCP_RAW_ODOM", "/odom/unfiltered"), self.on_raw,
+                                 qos_profile_sensor_data)
         self.create_subscription(BatteryState, "/battery", self.on_battery, qos_profile_sensor_data)
         self.create_subscription(String, "/mtrobo/mode", self.on_mode, 10)
         status_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -71,6 +75,10 @@ class Robot(Node):
         p = m.pose.pose
         with self.lock:
             self.odom = (time.monotonic(), p.position.x, p.position.y, yaw_of(p.orientation))
+
+    def on_raw(self, _m: Odometry):
+        with self.lock:
+            self.raw_t = time.monotonic()
 
     def on_battery(self, m: BatteryState):
         with self.lock:
@@ -96,6 +104,12 @@ class Robot(Node):
         with self.lock:
             o = self.odom
         return None if o is None else (time.monotonic() - o[0], o[1], o[2], o[3])
+
+    def raw_age(self):
+        """seconds since the ESP32's raw odometry last arrived, or None if never"""
+        with self.lock:
+            t = self.raw_t
+        return None if t is None else time.monotonic() - t
 
     def nav_goal_active(self) -> bool:
         with self.lock:

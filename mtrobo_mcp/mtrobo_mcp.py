@@ -10,8 +10,10 @@ MTROBO_MCP_BIND only (default 127.0.0.1): LAN at most, never the internet.
 Safety, until the classroom hub (item 5) is in place:
   - speed clamped to 0.2 m/s and 0.8 rad/s (env can only lower it)
   - one motion at a time: a new move / turn while one runs gets ok:false; stop always works
-  - no motion while a Nav2 goal runs, or when /odom is stale (micro-ROS agent / ESP32 down)
-  - a motion stops and answers ok:false when /odom goes stale, on timeout, or on stop
+  - no motion while a Nav2 goal runs, or when the ESP32's raw odometry (/odom/unfiltered) is stale: the EKF keeps
+    publishing /odom after the micro-ROS agent stops, so /odom alone cannot tell that the robot link is gone
+  - a motion stops and answers ok:false when either odometry goes stale, on timeout, or on stop
+  - get_status: ready is false below 20 % battery
 """
 import asyncio
 import json
@@ -35,7 +37,9 @@ MAX_ANG = min(HARD_MAX_ANG, float(env("MTROBO_MCP_MAX_ANG", HARD_MAX_ANG)))
 MIN_LIN, MIN_ANG = 0.05, 0.3                                    # below this the wheels stall on the floor
 DIST_TOL, ANG_TOL = 0.01, math.radians(1.5)
 MOVE_TIMEOUT, TURN_TIMEOUT = 30.0, 30.0
-ODOM_MAX_AGE = 0.5                                              # s: older = agent / ESP32 / EKF stopped
+ODOM_MAX_AGE = 0.5                                              # s: /odom (EKF) older = EKF stopped
+RAW_MAX_AGE = 0.5                                               # s: /odom/unfiltered older = agent / ESP32 down
+LOW_BATTERY = 20                                                # %: get_status ready false below this
 RATE = 20.0                                                     # Hz control loop
 
 R: rb.Robot = None                                              # set in main()
@@ -70,11 +74,16 @@ async def preflight():
             c = st.get(cid)
             if c is not None and not c.get("ok"):
                 return f"{word}: {c.get('detail', '')}".rstrip(": ")
+    raw = R.raw_age()
+    if raw is None:
+        return "ยังไม่มีข้อมูล /odom/unfiltered จาก ESP32 (micro-ROS agent หรือ ESP32 อาจหลุด)"
+    if raw > RAW_MAX_AGE:
+        return f"ไม่มีข้อมูลจาก ESP32 มา {raw:.1f} วินาที (micro-ROS agent หรือ ESP32 อาจหลุด)"
     o = R.odom_now()
     if o is None:
-        return "ยังไม่มีข้อมูล /odom (micro-ROS agent หรือ ESP32 อาจหลุด)"
+        return "ยังไม่มีข้อมูล /odom (EKF อาจไม่ทำงาน)"
     if o[0] > ODOM_MAX_AGE:
-        return f"ข้อมูล /odom ค้างมา {o[0]:.1f} วินาที (micro-ROS agent หรือ ESP32 อาจหลุด)"
+        return f"ข้อมูล /odom ค้างมา {o[0]:.1f} วินาที (EKF อาจไม่ทำงาน)"
     if R.nav_goal_active():
         return "Nav2 กำลังนำทางอยู่ สั่ง stop ก่อนถ้าต้องการขยับเอง"
     return None
@@ -100,10 +109,14 @@ async def run_motion(name: str, target: float, timeout: float, progress, command
             await asyncio.sleep(1.0 / RATE)
             if stop_seq != my_stop:
                 return False, "ถูกสั่งหยุด (stop)", done
+            raw = R.raw_age()
+            if raw is None or raw > RAW_MAX_AGE:
+                R.halt()
+                return False, "ขาดข้อมูลจาก ESP32 ระหว่างเคลื่อนที่ (micro-ROS agent หรือ ESP32 อาจหลุด) สั่งหยุดแล้ว", done
             o = R.odom_now()
             if o is None or o[0] > ODOM_MAX_AGE:
                 R.halt()
-                return False, "ขาดข้อมูล /odom ระหว่างเคลื่อนที่ (micro-ROS agent หรือ ESP32 อาจหลุด) หยุดหุ่นแล้ว", done
+                return False, "ขาดข้อมูล /odom ระหว่างเคลื่อนที่ (EKF อาจไม่ทำงาน) หยุดหุ่นแล้ว", done
             done = progress(start, o)
             remaining = target - done
             if abs(remaining) <= (DIST_TOL if name == "move" else ANG_TOL) or remaining * target < 0:
@@ -230,13 +243,14 @@ async def stop() -> dict:
 @server.tool(description=(
     "Robot readiness: battery, micro-ROS agent, ESP32 link, lidar, odometry, Nav2 mode (idle / slam / nav) and "
     "whether a Nav2 goal runs, the map in use, and the motion running now. result.ready is true when the robot "
-    "can move. Read-only."),
+    "can move (false below 20 % battery). Read-only."),
     annotations=ToolAnnotations(readOnlyHint=True))
 async def get_status() -> dict:
     st = await asyncio.to_thread(R.machine_status)
     snap = R.snapshot()
     o = R.odom_now()
-    odom_ok = o is not None and o[0] <= ODOM_MAX_AGE
+    raw = R.raw_age()
+    odom_ok = o is not None and o[0] <= ODOM_MAX_AGE and raw is not None and raw <= RAW_MAX_AGE
 
     def chk(cid):
         if st is None or cid not in st:
@@ -247,7 +261,8 @@ async def get_status() -> dict:
         "battery": snap["battery"],
         "agent": chk("agent"), "esp32": chk("esp32"), "lidar": chk("lidar"),
         "rosbridge": chk("rosbridge"), "manager": chk("manager"),
-        "odom": {"ok": odom_ok, "age_s": round(o[0], 1) if o else None},
+        "odom": {"ok": odom_ok, "age_s": round(o[0], 1) if o else None,
+                 "esp32_age_s": round(raw, 1) if raw is not None else None},
         "nav2": {"mode": snap["mode"], "goal_active": R.nav_goal_active()},
         "map": snap["map"],
         "moving": busy,
@@ -259,16 +274,17 @@ async def get_status() -> dict:
         names = {"agent": "micro-ROS agent", "esp32": "ESP32", "lidar": "ไลดาร์"}
         problems += [f"{n} ไม่พร้อม" for cid, n in names.items() if out[cid] and not out[cid]["ok"]]
     if not odom_ok:
-        problems.append("ไม่มีข้อมูล /odom")
+        problems.append("ไม่มีข้อมูล odometry จาก ESP32" if raw is None or raw > RAW_MAX_AGE else "ไม่มีข้อมูล /odom")
     b = snap["battery"]
-    if b and b["percent"] is not None and b["percent"] < 20:
-        problems.append(f"แบตเตอรี่ต่ำ {b['percent']}%")
+    low_battery = bool(b and b["percent"] is not None and b["percent"] < LOW_BATTERY)
+    if low_battery:
+        problems.append(f"แบตเตอรี่ต่ำ {b['percent']}% (ต่ำกว่า {LOW_BATTERY}%)")
     if busy:
         problems.append(f"กำลังทำคำสั่ง {busy} อยู่")
     if out["nav2"]["goal_active"]:
         problems.append("Nav2 กำลังนำทางอยู่")
     agent_ok = out["agent"] is None or out["agent"]["ok"]
-    out["ready"] = odom_ok and agent_ok and busy is None and not out["nav2"]["goal_active"]
+    out["ready"] = odom_ok and agent_ok and not low_battery and busy is None and not out["nav2"]["goal_active"]
     why = "; ".join(problems) or "พร้อมใช้งาน"
     return logged("get_status", {}, res(True, why, **out))
 
