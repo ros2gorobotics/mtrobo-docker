@@ -3,7 +3,7 @@
 FROM ghcr.io/ros2gorobotics/mtrobo-docker:jazzy
 USER root
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3-venv \
+ && apt-get install -y --no-install-recommends python3-venv tesseract-ocr tesseract-ocr-tha tesseract-ocr-eng \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv --system-site-packages /opt/mcp-venv \
  && /opt/mcp-venv/bin/pip install --no-cache-dir "mcp==2.4.0"
