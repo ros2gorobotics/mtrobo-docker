@@ -324,6 +324,88 @@ log ของทุกคำสั่ง (เวลา, เครื่องม
 > 💡 **OpenClaw:** ต้องปิด Code Mode (`openclaw config set tools.codeMode false --json`) ไม่อย่างนั้นบางโมเดล (เช่น Gemini flash-lite)
 > จะเรียกเครื่องมือผ่าน `exec` ซึ่งส่งต่อได้แค่ JSON ภาพจาก `capture_image` จะหายไป และโมเดลจะ**เดาภาพเอง**โดยไม่ได้เห็นภาพจริง
 
+### ติดตั้ง OpenClaw + WebChat (ใบงานข้อ ③ ขั้นแรก, ยังไม่ต่อ LINE)
+
+ทดสอบแล้วกับ OpenClaw 2026.12.16 บน Linux (VM `robot1` ใน VMware) ที่อยู่ LAN เดียวกับเครื่องที่รัน container `mtrobo`
+ใช้ Gemini ผ่าน API key
+
+> 🔑 **API key ให้ใส่ในตัวช่วยตั้งค่าของ OpenClaw เท่านั้น** ห้ามใส่ใน git, `.env`, README หรือแชท และห้ามส่งภาพหน้าจอที่เห็น key
+> ถ้า key หลุด ให้ลบทิ้งที่ https://aistudio.google.com/apikey แล้วสร้างใหม่ (key แบบใหม่ขึ้นต้นด้วย `AQ.` ถือว่าปกติ)
+
+**1. ติดตั้ง** (ต้องใช้ Node 24.16 ขึ้นไป)
+```bash
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/master/install.sh | bash   # ถ้ายังไม่มี nvm
+source ~/.nvm/nvm.sh && nvm install 24 && nvm alias default 24
+npm install -g --allow-scripts=@google/genai,esbuild,protobufjs,openclaw openclaw@2026.12.16
+```
+
+**2. ตั้งค่าครั้งแรก** (Gateway เปิดเฉพาะเครื่องนี้ ยังไม่ต่อช่องแชท)
+```bash
+openclaw onboard --auth-choice gemini-api-key --gateway-bind loopback --skip-channels
+```
+- ที่ **Google auth method** ให้เลือก **Gemini API key** แล้ววาง key (อย่าเลือก Keep current config ถ้าเคยตั้งไว้แล้วใช้ไม่ได้)
+- ที่ **Default model** ให้เลือก **`google/gemini-3.5-flash-lite`** (ดูตารางปัญหาด้านล่าง)
+- ถ้าขั้น AI access test ไม่ผ่านซ้ำๆ ให้เลือก **Continue anyway** แล้วตั้งโมเดลทีหลังด้วย `openclaw models set google/gemini-3.5-flash-lite`
+
+**3. จำกัดเครื่องมือของ agent ให้เหลือแค่หุ่น** (ค่าเริ่มต้นของ OpenClaw ให้สั่ง shell, อ่านเขียนไฟล์ และเปิดเว็บได้)
+```bash
+openclaw config set tools.profile minimal
+openclaw config set tools.alsoAllow '["bundle-mcp"]' --json
+openclaw config set tools.deny '["group:runtime","group:fs","group:ui","group:web","gateway"]' --json
+openclaw config set tools.web.search.enabled false --json
+openclaw config set tools.codeMode false --json     # ถ้าไม่ปิด ภาพจาก capture_image จะไม่ถึงโมเดล
+openclaw config validate
+```
+
+**4. ต่อ `mtrobo_mcp`** ใส่ IP ของเครื่องที่รัน container `mtrobo` (ถ้าเป็นเครื่องเดียวกันใช้ `127.0.0.1`)
+เครื่องนั้นต้องตั้ง `MTROBO_MCP_BIND` เป็น IP ของตัวเองใน LAN และเปิด Firewall พอร์ต 8000 เฉพาะเครือข่าย Private (ดูหัวข้อด้านบน)
+```bash
+systemctl --user stop openclaw-gateway             # คำสั่ง add / probe ต้องหยุด Gateway ก่อน
+openclaw mcp add mtrobo --url http://192.168.1.175:8000/mcp --transport streamable-http --timeout 45
+openclaw mcp doctor mtrobo --probe                 # ต้องได้ "mtrobo: ok"
+openclaw mcp probe mtrobo                          # ต้องเห็น "5 tools"
+openclaw mcp configure mtrobo --approval prompt
+systemctl --user start openclaw-gateway
+```
+> ⚠️ `--approval prompt` มีผลเฉพาะ runner ของ Codex **กับ Gemini จะไม่ถามก่อนเรียก move / turn**
+> สิ่งที่กันไว้ตอนนี้มีแค่ system prompt (ข้อ 5) กับข้อจำกัดใน `mtrobo_mcp` เอง (ความเร็ว ระยะ และไม่ขยับถ้าไม่พร้อม)
+
+**5. system prompt** อยู่ใน [mtrobo_mcp/openclaw/AGENTS-mtrobo.md](mtrobo_mcp/openclaw/AGENTS-mtrobo.md)
+(ตอบไทย เรียก `get_status` ก่อนเคลื่อนที่ คำสั่งไม่ชัดให้ถามกลับ "หยุด" ให้เรียก `stop` ทันที ห้ามเดาภาพ ห้ามระบุตัวคนในภาพ)
+```bash
+cat mtrobo_mcp/openclaw/AGENTS-mtrobo.md >> ~/.openclaw/workspace/AGENTS.md
+openclaw mcp reload
+```
+เมื่อแก้ system prompt หรือเพิ่มเครื่องมือใน `mtrobo_mcp` ให้รัน `openclaw mcp reload` ทุกครั้ง ไม่อย่างนั้นโมเดลจะยังเห็นรายการเครื่องมือเดิม
+
+**6. เปิด WebChat:** **http://127.0.0.1:18789/** (เปิดในเบราว์เซอร์บนเครื่องที่ติดตั้ง OpenClaw)
+ถ้าหน้าเว็บถาม token ให้รัน `openclaw dashboard` ซึ่งจะเปิดหน้าเว็บพร้อม token ให้
+```bash
+openclaw gateway status        # ต้องเห็น bind=loopback (127.0.0.1) และ Connectivity check: ok
+```
+> ⚠️ **ห้ามเปิด Gateway ออกอินเทอร์เน็ต** ห้าม port forward พอร์ต 18789 และห้ามใช้ tunnel สาธารณะ (Tailscale Funnel, ngrok ฯลฯ)
+> ถ้าจำเป็นต้องให้เครื่องอื่นใน LAN เปิด WebChat ได้ ให้ใช้ `--gateway-bind lan` ซึ่งต้องใช้ token (`openclaw gateway auth-token --show`)
+> และเบราว์เซอร์ใหม่ต้องขออนุมัติ (device pairing) ก่อนทุกครั้ง
+
+**7. ทดสอบ** (ไม่ขยับหุ่น)
+```bash
+openclaw agent --agent main -m "สถานะหุ่นตอนนี้เป็นอย่างไร (ยังไม่ต้องเคลื่อนที่)"
+openclaw agent --agent main -m "ถ่ายภาพจากกล้องหุ่นด้วย capture_image แล้วบรรยายว่าเห็นอะไรบ้าง ไม่ต้องเคลื่อนที่"
+```
+แล้วลองใน WebChat ส่วนการสั่งให้หุ่นเคลื่อนที่ ให้ลองเมื่อวางหุ่นในที่โล่งแล้วเท่านั้น
+
+**ปัญหาที่เจอบ่อย**
+
+| อาการ | สาเหตุ | แก้ |
+|---|---|---|
+| `This model was not found` | โมเดลนี้ใช้กับ key นี้ไม่ได้ (เช่น `gemini-4-argon`, `gemini-2.5-flash`) | `openclaw models set google/gemini-3.5-flash-lite` |
+| `Couldn't sign in to the AI service` | key ผิด, ถูกลบไปแล้ว หรือคัดลอกมาไม่ครบ | รัน onboard ใหม่ เลือก **Gemini API key** แล้วใช้ปุ่ม **Copy key** ใน AI Studio |
+| `Couldn't connect to the AI service` / 503 | โมเดลมีคนใช้มาก (`gemini-3.5-flash`, `flash-latest` เป็นบ่อย) | ใช้ `gemini-3.5-flash-lite` หรือรอแล้วลองใหม่ |
+| `Cannot admit ... exclusive offline state ownership` | คำสั่งนี้ต้องหยุด Gateway ก่อน | `systemctl --user stop openclaw-gateway` ทำเสร็จแล้ว `start` |
+| agent ตอบว่าต่อหุ่นไม่ได้ `EHOSTUNREACH` | เครื่อง OpenClaw ไม่ได้อยู่ LAN เดียวกับหุ่น (VM ได้ IP คนละวง เช่น 10.x) | ตั้ง Network Adapter ของ VM เป็น **Bridged** |
+| agent บอกว่าไม่มีเครื่องมือ `capture_image` | OpenClaw ยังใช้รายการเครื่องมือเก่า หรือ system prompt ยังไม่ได้เพิ่ม | ทำข้อ 5 ใหม่ แล้ว `openclaw mcp reload` |
+| agent บรรยายภาพที่ไม่ตรงกับของจริง | Code Mode เปิดอยู่ ภาพไม่ถึงโมเดล โมเดลจึงเดาภาพเอง | `openclaw config set tools.codeMode false --json` |
+
 ## คำสั่งที่ใช้ประจำ
 
 | ต้องการ | คำสั่ง |
