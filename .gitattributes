@@ -1,0 +1,2 @@
+# สคริปต์ที่รันใน container (Linux) ต้องเป็น LF เสมอ แม้ clone บน Windows
+*.sh text eol=lf
