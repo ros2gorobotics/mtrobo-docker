@@ -102,6 +102,7 @@ Settings → Network & internet → Wi-Fi → คลิกชื่อ Wi-Fi →
 | UDP 9999 | ข้อมูล lidar จากหุ่น |
 | TCP 9090 | rosbridge สำหรับหน้าเว็บ MTRobo |
 | TCP 3000 | หน้าเว็บ MTRobo (เปิดจากมือถือ) |
+| TCP 18789 | WebChat ของ OpenClaw (เฉพาะเมื่อเปิด profile `llm` และให้เครื่องอื่นใน LAN ใช้ ดูหัวข้อ "OpenClaw ใน Docker") |
 
 ---
 
@@ -328,7 +329,7 @@ MTROBO_MCP_BIND=127.0.0.1         # agent อยู่บนเครื่อ�
 docker logs mtrobo_mcp                           # ต้องมี "MCP on :8000/mcp"
 npx @modelcontextprotocol/inspector              # Transport: Streamable HTTP, URL: http://127.0.0.1:8000/mcp
 ```
-ใน Inspector ต้องเห็นเครื่องมือครบ 10 ตัว ลอง `get_status` ก่อน แล้วค่อยลอง `move` ระยะสั้นๆ โดยยกล้อหรือวางหุ่นในที่โล่ง
+ใน Inspector ต้องเห็นเครื่องมือครบ 11 ตัว ลอง `get_status` ก่อน แล้วค่อยลอง `move` ระยะสั้นๆ โดยยกล้อหรือวางหุ่นในที่โล่ง
 log ของทุกคำสั่ง (เวลา, เครื่องมือ, พารามิเตอร์, ผลลัพธ์) อยู่ใน `docker logs mtrobo_mcp`
 
 ทดสอบโดยไม่ใช้หุ่นได้ด้วย `mtrobo_mcp/dev/fake_base.py` (จำลอง `/cmd_vel` → `/odom`) และ `mtrobo_mcp/dev/fake_camera.py`
@@ -337,7 +338,83 @@ log ของทุกคำสั่ง (เวลา, เครื่องม
 > 💡 **OpenClaw:** ต้องปิด Code Mode (`openclaw config set tools.codeMode false --json`) ไม่อย่างนั้นบางโมเดล (เช่น Gemini flash-lite)
 > จะเรียกเครื่องมือผ่าน `exec` ซึ่งส่งต่อได้แค่ JSON ภาพจาก `capture_image` จะหายไป และโมเดลจะ**เดาภาพเอง**โดยไม่ได้เห็นภาพจริง
 
-### ติดตั้ง OpenClaw + WebChat (ใบงานข้อ ③ ขั้นแรก, ยังไม่ต่อ LINE)
+### OpenClaw ใน Docker (แนะนำ: ไม่ต้องเปิด VM)
+
+รัน OpenClaw Gateway + WebChat (Gemini) เป็น container `mtrobo_openclaw` บนเครื่อง Windows เครื่องเดียวกับหุ่น
+ใช้ image ทางการ `ghcr.io/openclaw/openclaw:2026.12.16` (ล็อกเวอร์ชันไว้) และใช้เครือข่ายเดียวกับ container `mtrobo`
+จึงคุยกับ MCP ที่ `127.0.0.1:8000` ได้เลย **ไม่ต้องเปิดพอร์ต 8000 ให้ LAN** (`MTROBO_MCP_BIND=127.0.0.1` ได้)
+
+- ค่าที่ใช้ (โมเดล `google/gemini-3.5-flash-lite`, Code Mode ปิด, ใช้ได้แค่เครื่องมือของหุ่น ไม่มี shell / ไฟล์ / เว็บ, MCP รอได้ 200 วินาที)
+  อยู่ในไฟล์ [`openclaw/mtrobo.json5`](openclaw/mtrobo.json5) ใส่ทับทุกครั้งที่ container เริ่ม
+- คำสั่งเรื่องหุ่น ([`mtrobo_mcp/openclaw/AGENTS-mtrobo.md`](mtrobo_mcp/openclaw/AGENTS-mtrobo.md)) ถูกคัดลอกลง `AGENTS.md` ของ OpenClaw ทุกครั้งที่เริ่ม
+- Gemini API key, token ของ Gateway และประวัติแชท อยู่ใน Docker volume `openclaw_state` เท่านั้น **ไม่อยู่ใน git และไม่อยู่ในโฟลเดอร์นี้**
+- ไม่ mount `docker.sock` และไม่เปิด sandbox
+
+**1. เปิดใน `.env`**
+```
+COMPOSE_PROFILES=mcp,llm
+MTROBO_MCP_BIND=127.0.0.1
+OPENCLAW_BIND=0.0.0.0         # 0.0.0.0 = เครื่องนี้ + LAN, 127.0.0.1 = เครื่องนี้เท่านั้น
+```
+
+**2. ดาวน์โหลด image แล้วเปิด** (ครั้งแรกโหลดประมาณ 700 MB)
+```powershell
+git pull
+docker compose pull openclaw
+docker compose up -d
+```
+`mtrobo` จะถูกสร้างใหม่หนึ่งครั้ง (เพิ่มพอร์ต 18789) container อื่นที่ใช้เครือข่ายของ `mtrobo` จะถูกสร้างใหม่ตามไปด้วย
+
+**3. onboard ครั้งเดียว: ใส่ Gemini API key เอง**
+```powershell
+docker compose run --rm -it openclaw openclaw onboard --auth-choice gemini-api-key --mode local --gateway-bind lan --gateway-port 18789 --gateway-auth token --skip-daemon --skip-channels --skip-search --skip-skills --skip-health --skip-ui --tui
+docker compose up -d openclaw
+```
+ตอบคำถามความปลอดภัยแล้ววาง key ตอนที่ถามเท่านั้น (ห้ามใส่ key ในคำสั่ง, `.env`, git, README หรือแชท)
+ก่อน onboard `docker logs mtrobo_openclaw` จะขึ้น "OpenClaw ยังไม่ได้ onboard" ทุก 1 นาที เป็นเรื่องปกติ
+
+**4. เปิด WebChat**
+- บนเครื่อง Windows: `http://localhost:18789` ใส่ token จากคำสั่งนี้ (token เป็นความลับ ห้ามส่งในแชท)
+  ```powershell
+  docker exec mtrobo_openclaw openclaw gateway auth-token --show
+  ```
+- เครื่องอื่น / มือถือใน LAN: `http://<IP เครื่อง Windows>:18789` กด **Pair this browser** หน้าเว็บจะแสดงรหัส เช่น `ABCD-EFGH`
+  แล้วอนุมัติบนเครื่อง Windows (อนุมัติเฉพาะรหัสที่ตัวเองขอและเห็นบนหน้าจอเท่านั้น)
+  ```powershell
+  docker exec -it mtrobo_openclaw openclaw pair ABCD-EFGH
+  ```
+  เปิด Firewall พอร์ต 18789 เฉพาะเครือข่าย Private (PowerShell แบบ Administrator):
+  ```powershell
+  New-NetFirewallRule -DisplayName "MTRobo WebChat" -Direction Inbound -Protocol TCP -LocalPort 18789 -Action Allow -Profile Private,Domain
+  ```
+
+> ⚠️ **ห้ามเปิดพอร์ต 18789 ออกอินเทอร์เน็ต** (ห้าม port forward ที่ router, ห้ามทำ tunnel) ใครเข้า WebChat ได้ก็สั่งหุ่นได้
+
+**5. ทดสอบ** (ไม่ขยับหุ่น)
+```powershell
+docker exec mtrobo_openclaw openclaw agent --agent main -m "สถานะหุ่นตอนนี้เป็นอย่างไร (ยังไม่ต้องเคลื่อนที่)"
+```
+
+แล้วลองใน WebChat ส่วนการสั่งให้หุ่นเคลื่อนที่ ให้ลองเมื่อวางหุ่นในที่โล่งแล้วเท่านั้น
+(`openclaw mcp probe` ใช้ไม่ได้ขณะ Gateway ทำงาน ให้ทดสอบด้วยคำสั่ง agent ข้างบนแทน)
+
+เมื่อใช้ใน Docker ได้แล้ว ปิด VM ได้เลย ถ้ายังเปิด OpenClaw บน VM ไว้ด้วย ทั้งสองตัวจะสั่งหุ่นตัวเดียวกันได้ (คำสั่งเคลื่อนที่ทำได้ทีละคำสั่ง)
+
+**อัปเดต / ดูแล**
+| ทำอะไร | คำสั่ง |
+|---|---|
+| อัปเดตคำสั่งหุ่นหรือค่าใน `openclaw/` หลัง `git pull` | `docker compose up -d --force-recreate openclaw` |
+| เพิ่มหรือแก้เครื่องมือใน MCP (build `mcp` ใหม่) | `docker compose up -d --build mcp` แล้ว `docker restart mtrobo_openclaw` (แค่ `openclaw mcp reload` ไม่พอ Gemini จะยังเห็นรายการเครื่องมือเก่า) |
+| ดู log | `docker logs --since 30m mtrobo_openclaw` |
+| เปลี่ยน key | รันคำสั่ง onboard ในข้อ 3 ใหม่ จะขึ้น `Replacement credential saved but inactive` ให้รันคำสั่ง `openclaw models auth activate ...` ที่มันพิมพ์ออกมา โดยใส่ `docker exec -it mtrobo_openclaw` ข้างหน้า (ไม่ activate = ยังใช้ key เก่า) |
+| รีสตาร์ท `mtrobo` | `docker compose up -d` (สร้าง `mtrobo_mcp` และ `mtrobo_openclaw` ใหม่ให้ด้วย) |
+
+> 🗑️ `docker compose down -v` **ลบ volume `openclaw_state`** (key, token, ประวัติแชท) ต้อง onboard ใหม่ ใช้ `docker compose down` (ไม่มี `-v`) ตามปกติ
+
+### ติดตั้ง OpenClaw + WebChat บน VM / เครื่อง Linux แยก (แบบเดิม, ใบงานข้อ ③ ขั้นแรก, ยังไม่ต่อ LINE)
+
+ใช้เมื่อไม่อยากรัน OpenClaw ใน Docker ถ้าใช้หัวข้อ "OpenClaw ใน Docker" ข้างบนแล้ว ข้ามหัวข้อนี้ได้
+
 
 ทดสอบแล้วกับ OpenClaw 2026.12.16 บน Linux (VM `robot1` ใน VMware) ที่อยู่ LAN เดียวกับเครื่องที่รัน container `mtrobo`
 ใช้ Gemini ผ่าน API key
