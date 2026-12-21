@@ -265,7 +265,7 @@ ros2 run tf2_ros tf2_echo base_link camera_link
 ## LLM agent (MCP) (ไม่บังคับ, ทดลอง)
 
 ให้ LLM agent ที่รองรับ MCP (เช่น OpenClaw) สั่งหุ่นได้ผ่าน **http://&lt;IP&gt;:8000/mcp** (MCP streamable-http)
-เครื่องมือตอนนี้มี `move`, `turn`, `stop`, `get_status` (ใบงาน 2026-12-20 ข้อ ①) และ `capture_image` (ข้อ ④ ส่วนแรก) รูปแบบผลลัพธ์ยังเป็นร่าง
+เครื่องมือตอนนี้มี `move`, `turn`, `stop`, `get_status` (ใบงาน 2026-12-20 ข้อ ①) `capture_image` (ข้อ ④ ส่วนแรก) และ `find_object` / `follow_object` (ติดตามวัตถุตามสี) รูปแบบผลลัพธ์ยังเป็นร่าง
 
 | เครื่องมือ | พารามิเตอร์ | ทำอะไร |
 |---|---|---|
@@ -274,6 +274,8 @@ ros2 run tf2_ros tf2_echo base_link camera_link
 | `stop` | – | หยุดทันที ยกเลิกคำสั่งที่ทำอยู่ และยกเลิก goal ของ Nav2 ทุกตัว ใช้ได้ตลอดเวลา |
 | `get_status` | – | แบตเตอรี่, agent, ESP32, ไลดาร์, `/odom`, โหมด Nav2, แผนที่ที่ใช้อยู่ |
 | `capture_image` | – | ภาพล่าสุดจากกล้องมือถือ (`/camera/image/compressed`) ส่งกลับเป็นภาพ JPEG ให้ LLM ดูได้ทันที ด้านยาวไม่เกิน 1024 px พร้อม `image_time` (UTC), `width`, `height` ภาพต้องใหม่กว่า 2 วินาที ถ้าไม่มีภาพตอบ `ok:false "ไม่มีภาพจากกล้อง"` |
+| `find_object` | `color` | หาวัตถุสี `red` / `orange` / `yellow` / `green` / `blue` ในภาพล่าสุด บอกว่าเห็นไหม อยู่ซ้าย ขวา หรือตรงหน้า (`x` −0.5..0.5) และขนาด (`width` ยิ่งมากยิ่งใกล้) ไม่ขยับหุ่น |
+| `follow_object` | `color`, `duration_s` 5..120 (ค่าเริ่มต้น 30) | ติดตามวัตถุสีนั้น: เลี้ยวซ้าย/ขวาให้วัตถุอยู่กลางภาพ เดินหน้าเมื่อวัตถุไกล ถอยหลังเมื่อใกล้เกิน (รักษาให้วัตถุกว้างประมาณ 25% ของภาพ) จบ `ok:true` เมื่อครบเวลา จบ `ok:false` เมื่อมองไม่เห็นวัตถุ 1.5 วินาที กล้องหรือ odometry หยุด หรือสั่ง `stop` |
 
 ทุกเครื่องมือตอบ `{"ok": true/false, "result": {...}, "reason": "ข้อความภาษาไทย"}`
 
@@ -284,6 +286,10 @@ ros2 run tf2_ros tf2_echo base_link camera_link
   จะสั่งหยุดและตอบ `ok:false` (ดู `/odom` อย่างเดียวไม่พอ เพราะ EKF ยังส่ง `/odom` ต่อแม้ agent หยุดแล้ว)
 - `get_status` ตอบ `ready: false` เมื่อแบตเตอรี่ต่ำกว่า 20%
 - ไม่มีเครื่องมือสั่ง shell แก้ไฟล์ หรือแก้พารามิเตอร์ และไม่ใช้ `docker.sock`
+- `follow_object` ช้ากว่าปกติ (เดินหน้าไม่เกิน 0.15 m/s ถอยไม่เกิน 0.1 m/s หมุนไม่เกิน 0.6 rad/s) และ**ไม่เดินหน้าหรือถอยเข้าหาสิ่งที่ไลดาร์เห็น**
+  ใกล้กว่า 0.35 m ด้านหน้า / 0.40 m ด้านหลัง (วัดจากไลดาร์ ±30°) แต่ยังหมุนตามได้ ถ้าไม่มีข้อมูลไลดาร์จะหมุนตามได้อย่างเดียว
+  ภาพจากกล้องค้างเกิน 0.6 วินาทีจะหยุดรอ ไม่วิ่งต่อด้วยคำสั่งเก่า ปรับระยะได้ด้วย env `MTROBO_MCP_FOLLOW_FRONT_STOP`, `MTROBO_MCP_FOLLOW_REAR_STOP`, `MTROBO_MCP_FOLLOW_WIDTH`
+  (และ `MTROBO_MCP_SCAN_YAW_DEG` ถ้าไลดาร์ติดหมุนไปจากด้านหน้าหุ่น)
 - `capture_image` เก็บแค่ภาพล่าสุดไว้ในหน่วยความจำ **ไม่บันทึกภาพลงดิสก์** (อาจมีนักเรียนในภาพ) และ log บันทึกแค่เวลาและขนาดภาพ ไม่บันทึกตัวภาพ
 
 **เปิดใช้งาน:** เพิ่มใน `.env`
@@ -315,11 +321,11 @@ MTROBO_MCP_BIND=127.0.0.1         # agent อยู่บนเครื่อ�
 docker logs mtrobo_mcp                           # ต้องมี "MCP on :8000/mcp"
 npx @modelcontextprotocol/inspector              # Transport: Streamable HTTP, URL: http://127.0.0.1:8000/mcp
 ```
-ใน Inspector ต้องเห็นเครื่องมือครบ 5 ตัว ลอง `get_status` ก่อน แล้วค่อยลอง `move` ระยะสั้นๆ โดยยกล้อหรือวางหุ่นในที่โล่ง
+ใน Inspector ต้องเห็นเครื่องมือครบ 7 ตัว ลอง `get_status` ก่อน แล้วค่อยลอง `move` ระยะสั้นๆ โดยยกล้อหรือวางหุ่นในที่โล่ง
 log ของทุกคำสั่ง (เวลา, เครื่องมือ, พารามิเตอร์, ผลลัพธ์) อยู่ใน `docker logs mtrobo_mcp`
 
 ทดสอบโดยไม่ใช้หุ่นได้ด้วย `mtrobo_mcp/dev/fake_base.py` (จำลอง `/cmd_vel` → `/odom`) และ `mtrobo_mcp/dev/fake_camera.py`
-(ส่งภาพทดสอบเข้า `/camera/image/compressed` ใช้ทดสอบเท่านั้น ไม่ได้อยู่ใน image) ดูวิธีใช้ในหัวไฟล์
+(ส่งภาพทดสอบเข้า `/camera/image/compressed` ใช้ทดสอบเท่านั้น ไม่ได้อยู่ใน image ใช้ `--world` จำลองลูกบอลสีแดงกับไลดาร์ให้ทดสอบ `follow_object`) ดูวิธีใช้ในหัวไฟล์
 
 > 💡 **OpenClaw:** ต้องปิด Code Mode (`openclaw config set tools.codeMode false --json`) ไม่อย่างนั้นบางโมเดล (เช่น Gemini flash-lite)
 > จะเรียกเครื่องมือผ่าน `exec` ซึ่งส่งต่อได้แค่ JSON ภาพจาก `capture_image` จะหายไป และโมเดลจะ**เดาภาพเอง**โดยไม่ได้เห็นภาพจริง
@@ -363,7 +369,7 @@ openclaw config validate
 systemctl --user stop openclaw-gateway             # คำสั่ง add / probe ต้องหยุด Gateway ก่อน
 openclaw mcp add mtrobo --url http://192.168.1.175:8000/mcp --transport streamable-http --timeout 45
 openclaw mcp doctor mtrobo --probe                 # ต้องได้ "mtrobo: ok"
-openclaw mcp probe mtrobo                          # ต้องเห็น "5 tools"
+openclaw mcp probe mtrobo                          # ต้องเห็น "7 tools"
 openclaw mcp configure mtrobo --approval prompt
 systemctl --user start openclaw-gateway
 ```

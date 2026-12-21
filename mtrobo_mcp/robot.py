@@ -3,7 +3,8 @@
 Reads   /odom (nav_msgs/Odometry, EKF: distance and heading), /odom/unfiltered (the ESP32's raw odometry: is the
         robot link alive? the EKF keeps publishing /odom at 20 Hz after the micro-ROS agent stops), /battery (sensor_msgs/BatteryState, ESP32), /mtrobo/mode (std_msgs/String JSON,
         mtrobo_manager), the Nav2 action status topics, /camera/image/compressed (sensor_msgs/CompressedImage, the
-        phone camera: only the latest picture is kept, in memory, never on disk), and
+        phone camera: only the latest picture is kept, in memory, never on disk), /scan (sensor_msgs/LaserScan:
+        follow_object will not drive into what the lidar sees), and
         GET http://127.0.0.1:<status port>/status (status_server).
 Writes  /cmd_vel (geometry_msgs/Twist) while a move / turn runs and on stop; Nav2 cancel-all requests on stop;
         /mtrobo/route/cancel on stop.
@@ -23,7 +24,7 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from sensor_msgs.msg import BatteryState, CompressedImage
+from sensor_msgs.msg import BatteryState, CompressedImage, LaserScan
 from std_msgs.msg import String
 
 # Nav2 actions that drive the robot; stop cancels every goal on each of them
@@ -56,6 +57,11 @@ class Robot(Node):
         self.mode = None          # (monotonic time, dict from /mtrobo/mode)
         self.nav_active = {}      # action name -> bool (a goal is accepted / executing / canceling)
         self.image = None         # (monotonic time, header stamp s, format, bytes): the latest camera picture, RAM only
+        self.image_seq = 0        # counts pictures, so a control loop can tell a new one from the one it has seen
+        self.scan = None          # (monotonic time, LaserScan)
+        # lidar angle 0 = robot front (URDF laser_pose: yaw 0; roll pi only mirrors left/right, and the sectors
+        # used here are symmetric about the front and the back). Set if a lidar is mounted turned.
+        self.scan_yaw = math.radians(float(env("MTROBO_MCP_SCAN_YAW_DEG", "0")))
 
         self.cmd_pub = self.create_publisher(Twist, env("MTROBO_MCP_CMD_VEL", "/cmd_vel"), 10)
         self.route_cancel_pub = self.create_publisher(String, "/mtrobo/route/cancel", 10)
@@ -67,6 +73,7 @@ class Robot(Node):
         self.create_subscription(String, "/mtrobo/mode", self.on_mode, 10)
         self.create_subscription(CompressedImage, env("MTROBO_MCP_CAMERA", "/camera/image/compressed"),
                                  self.on_image, qos_profile_sensor_data)
+        self.create_subscription(LaserScan, env("MTROBO_MCP_SCAN", "/scan"), self.on_scan, qos_profile_sensor_data)
         status_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.cancel_clients = {}
@@ -93,6 +100,11 @@ class Robot(Node):
         stamp = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
         with self.lock:
             self.image = (time.monotonic(), stamp, m.format, bytes(m.data))
+            self.image_seq += 1
+
+    def on_scan(self, m: LaserScan):
+        with self.lock:
+            self.scan = (time.monotonic(), m)
 
     def on_mode(self, m: String):
         try:
@@ -126,6 +138,29 @@ class Robot(Node):
         with self.lock:
             i = self.image
         return None if i is None else (time.monotonic() - i[0], i[1], i[2], i[3])
+
+    def image_with_seq(self):
+        """(seq, age s, bytes) of the latest camera picture, or None"""
+        with self.lock:
+            i, n = self.image, self.image_seq
+        return None if i is None else (n, time.monotonic() - i[0], i[3])
+
+    def obstacle(self, center_deg: float, half_deg: float):
+        """(scan age s, nearest range m in the sector around center_deg, robot frame, 0 = front) or None if no scan.
+        Range is inf when nothing valid is in the sector."""
+        with self.lock:
+            sc = self.scan
+        if sc is None:
+            return None
+        t, m = sc
+        c, h = math.radians(center_deg), math.radians(half_deg)
+        near = math.inf
+        a = m.angle_min + self.scan_yaw
+        for r in m.ranges:
+            if math.isfinite(r) and m.range_min <= r <= m.range_max and abs(wrap(a - c)) <= h:
+                near = min(near, r)
+            a += m.angle_increment
+        return time.monotonic() - t, near
 
     def nav_goal_active(self) -> bool:
         with self.lock:

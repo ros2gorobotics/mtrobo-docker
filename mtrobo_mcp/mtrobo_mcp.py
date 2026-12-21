@@ -3,7 +3,8 @@
 
 docs/requests/2026-12-20-llm-agent.md. Contract (result shape, tool names) is a DRAFT until the owner approves it.
 
-Tools: move, turn, stop, get_status (item 1), capture_image (item 4, first part).
+Tools: move, turn, stop, get_status (item 1), capture_image (item 4, first part),
+find_object / follow_object (follow a coloured object with the camera; owner's request 2026-12-21).
 Every tool returns {"ok": bool, "result": {...}, "reason": "<Thai>"}; capture_image also returns the picture as MCP
 image content (JPEG) so the LLM sees it. Pictures stay in memory only, never on disk (students may be in them).
 Transport: MCP streamable-http on http://<host>:8000/mcp. The port is published by docker-compose on
@@ -16,6 +17,8 @@ Safety, until the classroom hub (item 5) is in place:
     publishing /odom after the micro-ROS agent stops, so /odom alone cannot tell that the robot link is gone
   - a motion stops and answers ok:false when either odometry goes stale, on timeout, or on stop
   - get_status: ready is false below 20 % battery
+  - follow_object: slower (0.15 m/s forward, 0.1 m/s back), stops when the object is lost or the camera stops,
+    and never drives toward something the lidar sees closer than FOLLOW_FRONT_STOP / FOLLOW_REAR_STOP
 """
 import asyncio
 import base64
@@ -30,6 +33,8 @@ import time
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
+import cv2
+import numpy as np
 from PIL import Image, UnidentifiedImageError
 
 import robot as rb
@@ -52,6 +57,31 @@ HEADING_MAX_W = 0.4                                             # move: rad/s ca
 IMAGE_MAX_AGE = 2.0                                             # s: capture_image refuses an older picture
 IMAGE_MAX_SIDE = 1024                                           # px: capture_image shrinks the long side to this
 IMAGE_QUALITY = 80                                              # JPEG quality of the picture sent to the LLM
+
+# follow_object: colour ranges in OpenCV HSV (H 0..179). Red wraps around 0.
+COLORS = {
+    "red": [((0, 120, 70), (8, 255, 255)), ((170, 120, 70), (179, 255, 255))],
+    "orange": [((9, 120, 90), (20, 255, 255))],
+    "yellow": [((21, 100, 90), (34, 255, 255))],
+    "green": [((40, 80, 50), (85, 255, 255))],
+    "blue": [((95, 120, 50), (128, 255, 255))],
+}
+COLOR_TH = {"red": "แดง", "orange": "ส้ม", "yellow": "เหลือง", "green": "เขียว", "blue": "น้ำเงิน"}
+DETECT_WIDTH = 320                  # px: pictures are shrunk to this before looking for the colour
+MIN_AREA = 0.002                    # fraction of the picture: smaller blobs are noise
+FOLLOW_MAX_LIN, FOLLOW_MAX_BACK = min(MAX_LIN, 0.15), min(MAX_LIN, 0.10)   # m/s
+FOLLOW_MAX_ANG = min(MAX_ANG, 0.6)  # rad/s
+FOLLOW_K_W = 1.6                    # rad/s per unit of horizontal offset (offset -0.5..0.5)
+FOLLOW_K_V = 1.0                    # m/s per unit of width error
+FOLLOW_X_DEADBAND = 0.06            # offset this small: no turning
+FOLLOW_W_DEADBAND = 0.03            # width error this small: no driving
+FOLLOW_TURN_FIRST = 0.3             # offset bigger than this: turn only, do not drive
+FOLLOW_LOST_S = 1.5                 # s without seeing the object: stop and end
+FOLLOW_FRAME_HOLD_S = 0.6           # s: newest picture older than this -> stand still until a new one comes
+FOLLOW_FRONT_STOP = float(env("MTROBO_MCP_FOLLOW_FRONT_STOP", "0.35"))   # m from the lidar, front +-30 deg
+FOLLOW_REAR_STOP = float(env("MTROBO_MCP_FOLLOW_REAR_STOP", "0.40"))     # m from the lidar, back +-30 deg
+TARGET_WIDTH = float(env("MTROBO_MCP_FOLLOW_WIDTH", "0.25"))   # keep the object this wide in the picture
+SCAN_MAX_AGE = 1.0                  # s: older lidar data -> no driving forward or back (turning still allowed)
 
 R: rb.Robot = None                                              # set in main()
 busy = None                                                     # name of the running motion, or None
@@ -348,6 +378,184 @@ async def capture_image() -> CallToolResult:
     out = logged("capture_image", {}, res(True, "ถ่ายภาพแล้ว", image_time=when, width=w, height=h,
                                           image_age_s=round(age, 2)))
     return image_reply(out, jpeg)
+
+
+def detect(data: bytes, color: str):
+    """look for the biggest blob of a colour. None if none; else {x: centre -0.5 (left) .. 0.5 (right),
+    width: blob width / picture width, area: blob area / picture area}. In memory only."""
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError("not a picture")
+    h, w = img.shape[:2]
+    if w > DETECT_WIDTH:
+        img = cv2.resize(img, (DETECT_WIDTH, round(h * DETECT_WIDTH / w)), interpolation=cv2.INTER_AREA)
+        h, w = img.shape[:2]
+    hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV)
+    mask = None
+    for lo, hi in COLORS[color]:
+        m = cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
+        mask = m if mask is None else cv2.bitwise_or(mask, m)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    c = max(contours, key=cv2.contourArea)
+    area = cv2.contourArea(c) / (w * h)
+    if area < MIN_AREA:
+        return None
+    x, y, bw, bh = cv2.boundingRect(c)
+    return {"x": round((x + bw / 2) / w - 0.5, 3), "width": round(bw / w, 3), "area": round(area, 4)}
+
+
+def where(d) -> str:
+    if d["x"] < -0.15:
+        return "ทางซ้าย"
+    if d["x"] > 0.15:
+        return "ทางขวา"
+    return "ตรงหน้า"
+
+
+COLOR_ARG = "red | orange | yellow | green | blue"
+
+
+def check_color(color):
+    if color not in COLORS:
+        return f"color ต้องเป็นหนึ่งใน {COLOR_ARG}"
+    return None
+
+
+@server.tool(description=(
+    "Look for an object of one colour (red, orange, yellow, green, blue) in the latest camera picture. "
+    "result.found, result.x (-0.5 left .. 0.5 right of the picture centre), result.width (object width / picture "
+    "width: bigger = closer). Read-only: the robot does not move. Use it before follow_object."),
+    annotations=ToolAnnotations(readOnlyHint=True))
+async def find_object(color: str) -> dict:
+    p = {"color": color}
+    bad = check_color(color)
+    if bad:
+        return logged("find_object", p, res(False, bad))
+    img = R.image_with_seq()
+    if img is None or img[1] > IMAGE_MAX_AGE:
+        return logged("find_object", p, res(False, "ไม่มีภาพจากกล้อง"))
+    try:
+        d = await asyncio.to_thread(detect, img[2], color)
+    except ValueError:
+        return logged("find_object", p, res(False, "ภาพจากกล้องเปิดไม่ได้ (ไฟล์เสียหาย)"))
+    name = COLOR_TH[color]
+    if d is None:
+        return logged("find_object", p, res(True, f"ไม่เห็นวัตถุสี{name}ในภาพ", found=False))
+    return logged("find_object", p, res(True, f"เห็นวัตถุสี{name}{where(d)}", found=True, **d))
+
+
+@server.tool(description=(
+    "Follow an object of one colour (red, orange, yellow, green, blue) with the camera for duration_s seconds "
+    "(5..120, default 30): turns left / right to keep it in the middle of the picture, drives forward when it is "
+    "far and backward when it is too close. Ends ok true when the time is up; ok false when the object is lost "
+    "for 1.5 s, the camera or odometry stops, or on stop. Will not drive toward an obstacle the lidar sees "
+    "(it keeps turning). Slow: at most 0.15 m/s forward, 0.1 m/s back. Fails if another motion or a Nav2 goal "
+    "runs, or the object is not in the picture at the start. Call get_status and find_object first."))
+async def follow_object(color: str, duration_s: float = 30.0) -> dict:
+    global busy
+    p = {"color": color, "duration_s": duration_s}
+    bad = check_color(color) or check_number(duration_s, 5.0, 120.0, "duration_s")
+    if bad:
+        return logged("follow_object", p, res(False, bad))
+    name = COLOR_TH[color]
+    why = claim("follow_object")
+    if why:
+        return logged("follow_object", p, res(False, why))
+    my_stop = stop_seq
+    why = await preflight()
+    first = R.image_with_seq()
+    if not why and (first is None or first[1] > IMAGE_MAX_AGE):
+        why = "ไม่มีภาพจากกล้อง"
+    if not why:
+        try:
+            if await asyncio.to_thread(detect, first[2], color) is None:
+                why = f"ไม่เห็นวัตถุสี{name}ในภาพ จึงยังไม่เริ่มติดตาม"
+        except ValueError:
+            why = "ภาพจากกล้องเปิดไม่ได้ (ไฟล์เสียหาย)"
+    if not why and stop_seq != my_stop:
+        why = "ถูกสั่งหยุด (stop) ก่อนเริ่มเคลื่อนที่"
+    if why:
+        release()
+        return logged("follow_object", p, res(False, why))
+
+    t0 = time.monotonic()
+    start = R.odom_now()
+    seen_t = t0
+    last_seq = None
+    last = None                  # last detection
+    v = w = 0.0
+    stats = {"frames": 0, "seen": 0, "blocked": 0, "no_scan": 0}
+    ok, why = True, ""
+    try:
+        while True:
+            await asyncio.sleep(1.0 / RATE)
+            now = time.monotonic()
+            if stop_seq != my_stop:
+                ok, why = False, "ถูกสั่งหยุด (stop)"
+                break
+            raw, o = R.raw_age(), R.odom_now()
+            if raw is None or raw > RAW_MAX_AGE or o is None or o[0] > ODOM_MAX_AGE:
+                ok, why = False, "ขาดข้อมูล odometry ระหว่างติดตาม (micro-ROS agent หรือ ESP32 อาจหลุด) หยุดหุ่นแล้ว"
+                break
+            if now - t0 >= duration_s:
+                why = f"ติดตามวัตถุสี{name}ครบ {duration_s:g} วินาทีแล้ว"
+                break
+            img = R.image_with_seq()
+            if img is None or img[1] > FOLLOW_LOST_S:   # checked before "lost": no picture is not a lost object
+                ok, why = False, "ไม่มีภาพจากกล้องระหว่างติดตาม หยุดหุ่นแล้ว"
+                break
+            if img[0] != last_seq:            # a new picture: look again and work out the speeds
+                last_seq = img[0]
+                stats["frames"] += 1
+                try:
+                    d = await asyncio.to_thread(detect, img[2], color)
+                except ValueError:
+                    d = None
+                if d is not None:
+                    stats["seen"] += 1
+                    seen_t, last = now, d
+                    ex, ew = d["x"], TARGET_WIDTH - d["width"]
+                    w = 0.0 if abs(ex) < FOLLOW_X_DEADBAND else max(-FOLLOW_MAX_ANG, min(FOLLOW_MAX_ANG, -FOLLOW_K_W * ex))
+                    v = 0.0 if abs(ew) < FOLLOW_W_DEADBAND or abs(ex) > FOLLOW_TURN_FIRST else FOLLOW_K_V * ew
+                    v = max(-FOLLOW_MAX_BACK, min(FOLLOW_MAX_LIN, v))
+                    if v and abs(v) < MIN_LIN:
+                        v = math.copysign(MIN_LIN, v)
+                    if not v and w and abs(w) < MIN_ANG:
+                        w = math.copysign(MIN_ANG, w)      # turning in place needs this much to move at all
+                else:
+                    v = w = 0.0
+            if now - seen_t > FOLLOW_LOST_S:
+                ok, why = False, f"มองไม่เห็นวัตถุสี{name}แล้ว หยุดหุ่นแล้ว"
+                break
+            cv, cw = (v, w) if img[1] <= FOLLOW_FRAME_HOLD_S else (0.0, 0.0)
+            if cv:
+                ob = R.obstacle(0.0 if cv > 0 else 180.0, 30.0)
+                limit = FOLLOW_FRONT_STOP if cv > 0 else FOLLOW_REAR_STOP
+                if ob is None or ob[0] > SCAN_MAX_AGE:
+                    cv = 0.0
+                    stats["no_scan"] += 1
+                elif ob[1] < limit:
+                    cv = 0.0
+                    stats["blocked"] += 1
+            R.drive(cv, cw)
+    finally:
+        R.halt()
+        await settle()
+        busy = None
+    o = R.odom_now()
+    moved = math.hypot(o[1] - start[1], o[2] - start[2]) if o and start else None
+    out = {"color": color, "seconds": round(time.monotonic() - t0, 1), "frames": stats["frames"],
+           "frames_seen": stats["seen"], "blocked_by_lidar_s": round(stats["blocked"] / RATE, 1),
+           "no_lidar_s": round(stats["no_scan"] / RATE, 1),
+           "moved_m": round(moved, 2) if moved is not None else None,
+           "heading_change_deg": round(math.degrees(rb.wrap(o[3] - start[3])), 1) if o and start else None,
+           "last_seen": last}
+    if ok and stats["no_scan"]:
+        why += " (ไม่มีข้อมูลไลดาร์ จึงหมุนตามได้อย่างเดียว ไม่เดินหน้าหรือถอยหลัง)"
+    return logged("follow_object", p, res(ok, why, **out))
 
 
 def main():
