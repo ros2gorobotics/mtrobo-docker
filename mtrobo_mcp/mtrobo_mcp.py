@@ -3,7 +3,9 @@
 
 docs/requests/2026-12-20-llm-agent.md. Contract (result shape, tool names) is a DRAFT until the owner approves it.
 
-Tools: move, turn, stop, get_status. Every tool returns {"ok": bool, "result": {...}, "reason": "<Thai>"}.
+Tools: move, turn, stop, get_status (item 1), capture_image (item 4, first part).
+Every tool returns {"ok": bool, "result": {...}, "reason": "<Thai>"}; capture_image also returns the picture as MCP
+image content (JPEG) so the LLM sees it. Pictures stay in memory only, never on disk (students may be in them).
 Transport: MCP streamable-http on http://<host>:8000/mcp. The port is published by docker-compose on
 MTROBO_MCP_BIND only (default 127.0.0.1): LAN at most, never the internet.
 
@@ -16,6 +18,9 @@ Safety, until the classroom hub (item 5) is in place:
   - get_status: ready is false below 20 % battery
 """
 import asyncio
+import base64
+import datetime
+import io
 import json
 import logging
 import math
@@ -24,7 +29,8 @@ import time
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
+from PIL import Image, UnidentifiedImageError
 
 import robot as rb
 
@@ -43,6 +49,9 @@ LOW_BATTERY = 20                                                # %: get_status 
 RATE = 20.0                                                     # Hz control loop
 HEADING_K = 2.5                                                 # move: rad/s of correction per rad of heading error
 HEADING_MAX_W = 0.4                                             # move: rad/s cap on that correction
+IMAGE_MAX_AGE = 2.0                                             # s: capture_image refuses an older picture
+IMAGE_MAX_SIDE = 1024                                           # px: capture_image shrinks the long side to this
+IMAGE_QUALITY = 80                                              # JPEG quality of the picture sent to the LLM
 
 R: rb.Robot = None                                              # set in main()
 busy = None                                                     # name of the running motion, or None
@@ -298,6 +307,47 @@ async def get_status() -> dict:
     out["ready"] = odom_ok and agent_ok and not low_battery and busy is None and not out["nav2"]["goal_active"]
     why = "; ".join(problems) or "พร้อมใช้งาน"
     return logged("get_status", {}, res(True, why, **out))
+
+
+def to_jpeg(data: bytes):
+    """camera bytes -> (JPEG bytes, width, height) with the long side at most IMAGE_MAX_SIDE; all in memory"""
+    with Image.open(io.BytesIO(data)) as im:
+        im = im.convert("RGB")
+        im.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE))           # only shrinks, keeps the aspect ratio
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=IMAGE_QUALITY)
+        return buf.getvalue(), im.width, im.height
+
+
+def image_reply(out: dict, jpeg: bytes = None) -> CallToolResult:
+    content = [TextContent(type="text", text=json.dumps(out, ensure_ascii=False))]
+    if jpeg is not None:
+        content.append(ImageContent(type="image", data=base64.b64encode(jpeg).decode(), mime_type="image/jpeg"))
+    return CallToolResult(content=content, structured_content=out)
+
+
+@server.tool(description=(
+    "Take the latest picture from the robot's camera (/camera/image/compressed) and return it as a JPEG image "
+    "you can look at, plus result.image_time (UTC, ISO 8601), width and height. The picture must be newer than "
+    "2 s, otherwise ok is false and there is no image. Long side at most 1024 px. Read-only: the robot does not move."),
+    annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def capture_image() -> CallToolResult:
+    img = R.latest_image()
+    if img is None or img[0] > IMAGE_MAX_AGE:
+        age = None if img is None else round(img[0], 1)
+        why = "ไม่มีภาพจากกล้อง" if img is None else f"ไม่มีภาพจากกล้อง (ภาพล่าสุดเก่า {age} วินาที)"
+        return image_reply(logged("capture_image", {}, res(False, why, image_age_s=age)))
+    age, stamp, fmt, data = img
+    try:
+        jpeg, w, h = await asyncio.to_thread(to_jpeg, data)
+    except (UnidentifiedImageError, OSError, ValueError):
+        return image_reply(logged("capture_image", {}, res(False, "ภาพจากกล้องเปิดไม่ได้ (ไฟล์เสียหาย)",
+                                                           format=fmt, bytes=len(data))))
+    when = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).isoformat(timespec="milliseconds") \
+        if stamp > 0 else None
+    out = logged("capture_image", {}, res(True, "ถ่ายภาพแล้ว", image_time=when, width=w, height=h,
+                                          image_age_s=round(age, 2)))
+    return image_reply(out, jpeg)
 
 
 def main():

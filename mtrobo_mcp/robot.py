@@ -2,7 +2,9 @@
 
 Reads   /odom (nav_msgs/Odometry, EKF: distance and heading), /odom/unfiltered (the ESP32's raw odometry: is the
         robot link alive? the EKF keeps publishing /odom at 20 Hz after the micro-ROS agent stops), /battery (sensor_msgs/BatteryState, ESP32), /mtrobo/mode (std_msgs/String JSON,
-        mtrobo_manager), the Nav2 action status topics, and GET http://127.0.0.1:<status port>/status (status_server).
+        mtrobo_manager), the Nav2 action status topics, /camera/image/compressed (sensor_msgs/CompressedImage, the
+        phone camera: only the latest picture is kept, in memory, never on disk), and
+        GET http://127.0.0.1:<status port>/status (status_server).
 Writes  /cmd_vel (geometry_msgs/Twist) while a move / turn runs and on stop; Nav2 cancel-all requests on stop;
         /mtrobo/route/cancel on stop.
 Nothing else: no shell, no files, no parameters.
@@ -21,7 +23,7 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from sensor_msgs.msg import BatteryState
+from sensor_msgs.msg import BatteryState, CompressedImage
 from std_msgs.msg import String
 
 # Nav2 actions that drive the robot; stop cancels every goal on each of them
@@ -53,6 +55,7 @@ class Robot(Node):
         self.battery = None       # (monotonic time, BatteryState)
         self.mode = None          # (monotonic time, dict from /mtrobo/mode)
         self.nav_active = {}      # action name -> bool (a goal is accepted / executing / canceling)
+        self.image = None         # (monotonic time, header stamp s, format, bytes): the latest camera picture, RAM only
 
         self.cmd_pub = self.create_publisher(Twist, env("MTROBO_MCP_CMD_VEL", "/cmd_vel"), 10)
         self.route_cancel_pub = self.create_publisher(String, "/mtrobo/route/cancel", 10)
@@ -62,6 +65,8 @@ class Robot(Node):
                                  qos_profile_sensor_data)
         self.create_subscription(BatteryState, "/battery", self.on_battery, qos_profile_sensor_data)
         self.create_subscription(String, "/mtrobo/mode", self.on_mode, 10)
+        self.create_subscription(CompressedImage, env("MTROBO_MCP_CAMERA", "/camera/image/compressed"),
+                                 self.on_image, qos_profile_sensor_data)
         status_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.cancel_clients = {}
@@ -83,6 +88,11 @@ class Robot(Node):
     def on_battery(self, m: BatteryState):
         with self.lock:
             self.battery = (time.monotonic(), m)
+
+    def on_image(self, m: CompressedImage):
+        stamp = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+        with self.lock:
+            self.image = (time.monotonic(), stamp, m.format, bytes(m.data))
 
     def on_mode(self, m: String):
         try:
@@ -110,6 +120,12 @@ class Robot(Node):
         with self.lock:
             t = self.raw_t
         return None if t is None else time.monotonic() - t
+
+    def latest_image(self):
+        """(age s, header stamp s, format, bytes) of the latest camera picture, or None if none arrived"""
+        with self.lock:
+            i = self.image
+        return None if i is None else (time.monotonic() - i[0], i[1], i[2], i[3])
 
     def nav_goal_active(self) -> bool:
         with self.lock:
