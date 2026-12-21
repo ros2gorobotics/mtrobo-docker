@@ -5,7 +5,8 @@ docs/requests/2026-12-20-llm-agent.md. Contract (result shape, tool names) is a 
 
 Tools: move, turn, stop, get_status (item 1), capture_image (item 4, first part),
 find_object / follow_object (follow a coloured object with the camera; owner's request 2026-12-21),
-list_places / go_to (item 2: the map's "stations" from mtrobo_manager, Nav2 NavigateToPose).
+list_places / go_to (item 2: the map's "stations" from mtrobo_manager, Nav2 NavigateToPose),
+wait_for_change (wait on the robot until something new shows in front of the camera, then return that picture).
 Every tool returns {"ok": bool, "result": {...}, "reason": "<Thai>"}; capture_image also returns the picture as MCP
 image content (JPEG) so the LLM sees it. Pictures stay in memory only, never on disk (students may be in them).
 Transport: MCP streamable-http on http://<host>:8000/mcp. The port is published by docker-compose on
@@ -87,7 +88,17 @@ FOLLOW_REAR_STOP = float(env("MTROBO_MCP_FOLLOW_REAR_STOP", "0.40"))     # m fro
 TARGET_WIDTH = float(env("MTROBO_MCP_FOLLOW_WIDTH", "0.25"))   # keep the object this wide in the picture
 GOTO_TIMEOUT = 180.0                # s
 GOTO_MAX_LIN = min(MAX_LIN, 0.2)    # m/s: Nav2 speed limit while go_to runs (Nav2 is configured for 0.25)
-SCAN_MAX_AGE = 1.0                  # s: older lidar data -> no driving forward or back (turning still allowed)
+SCAN_MAX_AGE = 1.0
+# wait_for_change: a picture counts as changed when this share of its pixels differs from the first picture by
+# more than CHANGE_PIXEL (0..255, grey, after blur) on CHANGE_FRAMES pictures in a row; then it waits for the
+# scene to hold still (two pictures in a row nearly the same) for at most SETTLE_S, so a hand sign is fully up
+CHANGE_WIDTH = 160
+CHANGE_PIXEL = 30
+CHANGE_FRAC = float(env("MTROBO_MCP_CHANGE_FRAC", "0.03"))
+CHANGE_FRAMES = 2
+STILL_FRAC = 0.01
+SETTLE_S = 1.5
+WAIT_MAX_S = 180.0                  # s: older lidar data -> no driving forward or back (turning still allowed)
 
 R: rb.Robot = None                                              # set in main()
 busy = None                                                     # name of the running motion, or None
@@ -355,6 +366,23 @@ def to_jpeg(data: bytes):
         return buf.getvalue(), im.width, im.height
 
 
+def grey_small(data: bytes):
+    """camera bytes -> small blurred grey picture (numpy) for comparing, or None if it is not a picture"""
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return None
+    h, w = img.shape[:2]
+    img = cv2.resize(img, (CHANGE_WIDTH, max(1, round(h * CHANGE_WIDTH / w))), interpolation=cv2.INTER_AREA)
+    return cv2.GaussianBlur(img, (5, 5), 0)
+
+
+def changed_share(a, b) -> float:
+    """share of pixels that differ by more than CHANGE_PIXEL (0..1)"""
+    if a is None or b is None or a.shape != b.shape:
+        return 1.0
+    return float(np.count_nonzero(cv2.absdiff(a, b) > CHANGE_PIXEL)) / a.size
+
+
 def image_reply(out: dict, jpeg: bytes = None) -> CallToolResult:
     content = [TextContent(type="text", text=json.dumps(out, ensure_ascii=False))]
     if jpeg is not None:
@@ -562,6 +590,88 @@ async def follow_object(color: str, duration_s: float = 30.0) -> dict:
     if ok and stats["no_scan"]:
         why += " (ไม่มีข้อมูลไลดาร์ จึงหมุนตามได้อย่างเดียว ไม่เดินหน้าหรือถอยหลัง)"
     return logged("follow_object", p, res(ok, why, **out))
+
+
+@server.tool(description=(
+    "Wait, with the robot standing still, until something new appears in front of the camera (for example a "
+    "person raising a hand sign or holding up a card), then return that picture as a JPEG image so you can check "
+    "it, like capture_image. timeout_s 5..180 (default 60). result.changed is false when nothing changed before "
+    "the time ran out (then there is no image). If the picture does not show what you wait for, call "
+    "wait_for_change again: each call compares with the picture at its own start. Ends ok false on stop or when "
+    "the camera stops. Uses the motion slot, so the robot cannot be moved while it waits."),
+    structured_output=False)
+async def wait_for_change(timeout_s: float = 60.0) -> CallToolResult:
+    global busy
+    p = {"timeout_s": timeout_s}
+    bad = check_number(timeout_s, 5.0, WAIT_MAX_S, "timeout_s")
+    if bad:
+        return image_reply(logged("wait_for_change", p, res(False, bad)))
+    first = R.image_with_seq()
+    if first is None or first[1] > IMAGE_MAX_AGE:
+        return image_reply(logged("wait_for_change", p, res(False, "ไม่มีภาพจากกล้อง")))
+    base = await asyncio.to_thread(grey_small, first[2])
+    if base is None:
+        return image_reply(logged("wait_for_change", p, res(False, "ภาพจากกล้องเปิดไม่ได้ (ไฟล์เสียหาย)")))
+    why = claim("wait_for_change")
+    if why:
+        return image_reply(logged("wait_for_change", p, res(False, why)))
+    my_stop = stop_seq
+    t0 = time.monotonic()
+    seq, run, share = first[0], 0, 0.0
+    hit = None                                   # (bytes, share) of the picture that changed
+    ok, why = True, ""
+    try:
+        while True:
+            await asyncio.sleep(0.05)
+            if stop_seq != my_stop:
+                ok, why = False, "ถูกสั่งหยุด (stop)"
+                break
+            if time.monotonic() - t0 > timeout_s:
+                why = f"ไม่มีอะไรเปลี่ยนหน้ากล้องภายใน {timeout_s:g} วินาที"
+                break
+            img = R.image_with_seq()
+            if img is None or img[1] > IMAGE_MAX_AGE:
+                ok, why = False, "ไม่มีภาพจากกล้องระหว่างรอ"
+                break
+            if img[0] == seq:
+                continue
+            seq = img[0]
+            g = await asyncio.to_thread(grey_small, img[2])
+            share = changed_share(base, g)
+            run = run + 1 if share >= CHANGE_FRAC else 0
+            if run >= CHANGE_FRAMES:
+                hit = (img[2], share)
+                break
+        if hit is not None:                      # let the scene hold still, so the sign is fully up
+            last, t_settle = await asyncio.to_thread(grey_small, hit[0]), time.monotonic()
+            while time.monotonic() - t_settle < SETTLE_S and stop_seq == my_stop:
+                await asyncio.sleep(0.05)
+                img = R.image_with_seq()
+                if img is None or img[0] == seq or img[1] > IMAGE_MAX_AGE:
+                    continue
+                seq = img[0]
+                g = await asyncio.to_thread(grey_small, img[2])
+                if changed_share(base, g) >= CHANGE_FRAC:
+                    hit = (img[2], changed_share(base, g))
+                    if changed_share(last, g) < STILL_FRAC:
+                        break
+                last = g
+            if stop_seq != my_stop:
+                ok, why, hit = False, "ถูกสั่งหยุด (stop)", None
+    finally:
+        busy = None
+    waited = round(time.monotonic() - t0, 1)
+    if hit is None:
+        return image_reply(logged("wait_for_change", p, res(ok, why, changed=False, waited_s=waited)))
+    try:
+        jpeg, w, h = await asyncio.to_thread(to_jpeg, hit[0])
+    except (UnidentifiedImageError, OSError, ValueError):
+        return image_reply(logged("wait_for_change", p, res(False, "ภาพจากกล้องเปิดไม่ได้ (ไฟล์เสียหาย)",
+                                                             changed=True, waited_s=waited)))
+    out = logged("wait_for_change", p, res(True, f"มีบางอย่างเปลี่ยนหน้ากล้องหลังรอ {waited:g} วินาที ดูภาพเพื่อตรวจ",
+                                           changed=True, waited_s=waited, change=round(hit[1], 3),
+                                           width=w, height=h))
+    return image_reply(out, jpeg)
 
 
 def place_list(stations) -> list:

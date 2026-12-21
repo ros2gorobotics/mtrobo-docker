@@ -265,7 +265,7 @@ ros2 run tf2_ros tf2_echo base_link camera_link
 ## LLM agent (MCP) (ไม่บังคับ, ทดลอง)
 
 ให้ LLM agent ที่รองรับ MCP (เช่น OpenClaw) สั่งหุ่นได้ผ่าน **http://&lt;IP&gt;:8000/mcp** (MCP streamable-http)
-เครื่องมือตอนนี้มี `move`, `turn`, `stop`, `get_status` (ใบงาน 2026-12-20 ข้อ ①) `capture_image` (ข้อ ④ ส่วนแรก) `find_object` / `follow_object` (ติดตามวัตถุตามสี) และ `list_places` / `go_to` (ข้อ ② นำทางไปจุดที่ตั้งชื่อ) รูปแบบผลลัพธ์ยังเป็นร่าง
+เครื่องมือตอนนี้มี `move`, `turn`, `stop`, `get_status` (ใบงาน 2026-12-20 ข้อ ①) `capture_image` (ข้อ ④ ส่วนแรก) `find_object` / `follow_object` (ติดตามวัตถุตามสี) `list_places` / `go_to` (ข้อ ② นำทางไปจุดที่ตั้งชื่อ) และ `wait_for_change` (รอสัญญาณหน้ากล้อง) รูปแบบผลลัพธ์ยังเป็นร่าง
 
 | เครื่องมือ | พารามิเตอร์ | ทำอะไร |
 |---|---|---|
@@ -278,6 +278,7 @@ ros2 run tf2_ros tf2_echo base_link camera_link
 | `follow_object` | `color`, `duration_s` 5..120 (ค่าเริ่มต้น 30) | ติดตามวัตถุสีนั้น: เลี้ยวซ้าย/ขวาให้วัตถุอยู่กลางภาพ เดินหน้าเมื่อวัตถุไกล ถอยหลังเมื่อใกล้เกิน (รักษาให้วัตถุกว้างประมาณ 25% ของภาพ) จบ `ok:true` เมื่อครบเวลา จบ `ok:false` เมื่อมองไม่เห็นวัตถุ 1.5 วินาที กล้องหรือ odometry หยุด หรือสั่ง `stop` |
 | `list_places` | – | รายชื่อจุดของแผนที่ที่ Nav2 ใช้อยู่ `[{name, label, x, y, yaw_deg}]` มาจาก **จุดหมาย (stations)** ที่ตั้งในหน้าเว็บ MTRobo (`name` = id ของจุด, `label` = ชื่อภาษาไทย) |
 | `go_to` | `place` (name หรือ label จาก `list_places`) | นำทางด้วย Nav2 (NavigateToPose) ไปยังจุดนั้นและหันหน้าตาม yaw ที่บันทึกไว้ หมดเวลา 180 วินาที ถ้าไม่มีจุดชื่อนั้น ตอบ `ok:false` พร้อมรายชื่อจุดที่มี ผลลัพธ์บอกระยะที่ห่างจากจุด (`distance_m`) และมุมที่หันผิด (`yaw_error_deg`) |
+| `wait_for_change` | `timeout_s` 5..180 (ค่าเริ่มต้น 60) | หุ่นยืนนิ่งแล้วเฝ้ากล้องเอง (ประมาณ 5 ภาพต่อวินาที) จนมีอะไรใหม่โผล่หน้ากล้อง เช่น คนชูมือหรือชูป้าย แล้วส่งภาพนั้นกลับให้ LLM ตรวจว่าใช่สัญญาณที่รอหรือไม่ (ถ้าไม่ใช่ LLM เรียกซ้ำได้) ครบเวลาแล้วไม่มีอะไรเปลี่ยน ตอบ `changed:false` ระหว่างรอสั่งหุ่นเคลื่อนที่ไม่ได้ `stop` ใช้ได้ตลอด |
 
 ทุกเครื่องมือตอบ `{"ok": true/false, "result": {...}, "reason": "ข้อความภาษาไทย"}`
 
@@ -325,7 +326,7 @@ MTROBO_MCP_BIND=127.0.0.1         # agent อยู่บนเครื่อ�
 docker logs mtrobo_mcp                           # ต้องมี "MCP on :8000/mcp"
 npx @modelcontextprotocol/inspector              # Transport: Streamable HTTP, URL: http://127.0.0.1:8000/mcp
 ```
-ใน Inspector ต้องเห็นเครื่องมือครบ 9 ตัว ลอง `get_status` ก่อน แล้วค่อยลอง `move` ระยะสั้นๆ โดยยกล้อหรือวางหุ่นในที่โล่ง
+ใน Inspector ต้องเห็นเครื่องมือครบ 10 ตัว ลอง `get_status` ก่อน แล้วค่อยลอง `move` ระยะสั้นๆ โดยยกล้อหรือวางหุ่นในที่โล่ง
 log ของทุกคำสั่ง (เวลา, เครื่องมือ, พารามิเตอร์, ผลลัพธ์) อยู่ใน `docker logs mtrobo_mcp`
 
 ทดสอบโดยไม่ใช้หุ่นได้ด้วย `mtrobo_mcp/dev/fake_base.py` (จำลอง `/cmd_vel` → `/odom`) และ `mtrobo_mcp/dev/fake_camera.py`
@@ -371,9 +372,9 @@ openclaw config validate
 เครื่องนั้นต้องตั้ง `MTROBO_MCP_BIND` เป็น IP ของตัวเองใน LAN และเปิด Firewall พอร์ต 8000 เฉพาะเครือข่าย Private (ดูหัวข้อด้านบน)
 ```bash
 systemctl --user stop openclaw-gateway             # คำสั่ง add / probe ต้องหยุด Gateway ก่อน
-openclaw mcp add mtrobo --url http://192.168.1.175:8000/mcp --transport streamable-http --timeout 45
+openclaw mcp add mtrobo --url http://192.168.1.175:8000/mcp --transport streamable-http --timeout 200
 openclaw mcp doctor mtrobo --probe                 # ต้องได้ "mtrobo: ok"
-openclaw mcp probe mtrobo                          # ต้องเห็น "9 tools"
+openclaw mcp probe mtrobo                          # ต้องเห็น "10 tools"
 openclaw mcp configure mtrobo --approval prompt
 systemctl --user start openclaw-gateway
 ```

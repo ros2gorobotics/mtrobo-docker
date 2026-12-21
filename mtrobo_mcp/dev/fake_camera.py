@@ -8,6 +8,7 @@
 Control files, so a test can change it while it runs:
     /tmp/fake_camera_off     exists -> stop publishing (capture_image must then answer "ไม่มีภาพจากกล้อง")
     /tmp/fake_camera_bad     exists -> publish bytes that are not a picture
+    /tmp/fake_camera_ok      exists -> a card saying "OK" is held up in front of the camera (for wait_for_change)
 --world only:
     /tmp/fake_obj            "x y" of the ball in the odom frame, metres (default "1.2 0.3"); change it to move the ball
     /tmp/fake_scan_near      exists -> the lidar sees a wall 0.2 m in front (follow_object must not drive forward)
@@ -34,6 +35,21 @@ def jpeg(im) -> bytes:
     return buf.getvalue()
 
 
+def ok_card(base: bytes) -> bytes:
+    """the same picture with a big white card saying OK held up in the middle"""
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.open(io.BytesIO(base)).convert("RGB")
+    w, h = im.size
+    d = ImageDraw.Draw(im)
+    d.rectangle((w * 0.3, h * 0.2, w * 0.7, h * 0.75), fill=(250, 250, 250), outline=(0, 0, 0), width=8)
+    try:
+        font = ImageFont.truetype("DejaVuSans-Bold.ttf", int(h * 0.25))
+    except OSError:
+        font = ImageFont.load_default()
+    d.text((w * 0.36, h * 0.3), "OK", fill=(0, 120, 0), font=font)
+    return jpeg(im)
+
+
 def test_card() -> bytes:
     from PIL import Image, ImageDraw, ImageFont
     im = Image.new("RGB", (1920, 1080), (235, 235, 235))
@@ -56,6 +72,7 @@ class FakeCamera(Node):
                          durability=DurabilityPolicy.VOLATILE)
         self.pub = self.create_publisher(CompressedImage, "/camera/image/compressed", qos)
         self.picture = picture
+        self.ok_picture = ok_card(picture) if picture else None
         self.world = world
         self.pose = (0.0, 0.0, 0.0)
         if world:
@@ -114,7 +131,8 @@ class FakeCamera(Node):
         if os.path.exists("/tmp/fake_camera_bad"):
             m.data = b"not a picture"
         else:
-            m.data = self.render() if self.world else self.picture
+            m.data = self.render() if self.world else \
+                (self.ok_picture if os.path.exists("/tmp/fake_camera_ok") else self.picture)
         self.pub.publish(m)
 
 
