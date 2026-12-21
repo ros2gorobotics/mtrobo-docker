@@ -4,7 +4,8 @@
 docs/requests/2026-12-20-llm-agent.md. Contract (result shape, tool names) is a DRAFT until the owner approves it.
 
 Tools: move, turn, stop, get_status (item 1), capture_image (item 4, first part),
-find_object / follow_object (follow a coloured object with the camera; owner's request 2026-12-21).
+find_object / follow_object (follow a coloured object with the camera; owner's request 2026-12-21),
+list_places / go_to (item 2: the map's "stations" from mtrobo_manager, Nav2 NavigateToPose).
 Every tool returns {"ok": bool, "result": {...}, "reason": "<Thai>"}; capture_image also returns the picture as MCP
 image content (JPEG) so the LLM sees it. Pictures stay in memory only, never on disk (students may be in them).
 Transport: MCP streamable-http on http://<host>:8000/mcp. The port is published by docker-compose on
@@ -19,6 +20,8 @@ Safety, until the classroom hub (item 5) is in place:
   - get_status: ready is false below 20 % battery
   - follow_object: slower (0.15 m/s forward, 0.1 m/s back), stops when the object is lost or the camera stops,
     and never drives toward something the lidar sees closer than FOLLOW_FRONT_STOP / FOLLOW_REAR_STOP
+  - go_to: Nav2 speed limited to GOTO_MAX_LIN (0.2 m/s) on /speed_limit while it runs; cancelled on stop, timeout,
+    or when the ESP32's odometry stops
 """
 import asyncio
 import base64
@@ -32,6 +35,7 @@ import time
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from action_msgs.msg import GoalStatus
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 import cv2
 import numpy as np
@@ -81,6 +85,8 @@ FOLLOW_FRAME_HOLD_S = 0.6           # s: newest picture older than this -> stand
 FOLLOW_FRONT_STOP = float(env("MTROBO_MCP_FOLLOW_FRONT_STOP", "0.35"))   # m from the lidar, front +-30 deg
 FOLLOW_REAR_STOP = float(env("MTROBO_MCP_FOLLOW_REAR_STOP", "0.40"))     # m from the lidar, back +-30 deg
 TARGET_WIDTH = float(env("MTROBO_MCP_FOLLOW_WIDTH", "0.25"))   # keep the object this wide in the picture
+GOTO_TIMEOUT = 180.0                # s
+GOTO_MAX_LIN = min(MAX_LIN, 0.2)    # m/s: Nav2 speed limit while go_to runs (Nav2 is configured for 0.25)
 SCAN_MAX_AGE = 1.0                  # s: older lidar data -> no driving forward or back (turning still allowed)
 
 R: rb.Robot = None                                              # set in main()
@@ -556,6 +562,141 @@ async def follow_object(color: str, duration_s: float = 30.0) -> dict:
     if ok and stats["no_scan"]:
         why += " (ไม่มีข้อมูลไลดาร์ จึงหมุนตามได้อย่างเดียว ไม่เดินหน้าหรือถอยหลัง)"
     return logged("follow_object", p, res(ok, why, **out))
+
+
+def place_list(stations) -> list:
+    """mtrobo_manager stations -> [{name, label, x, y, yaw}] (name = station id, label = station name)"""
+    out = []
+    for st in stations:
+        try:
+            out.append({"name": str(st.get("id", "")), "label": str(st.get("name", "")),
+                        "x": round(float(st["x"]), 3), "y": round(float(st["y"]), 3),
+                        "yaw_deg": round(math.degrees(float(st.get("yaw", 0.0))), 1)})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def current_places():
+    """(map, places, reason): reason (Thai) is set when there is no map with places to use"""
+    mode = R.snapshot()["mode"]
+    if mode != "nav":
+        now = {"slam": "ทำแผนที่ (SLAM)", "idle": "ว่าง", None: "ไม่ทราบ (ไม่มีข้อมูล /mtrobo/mode)"}.get(mode, mode)
+        return None, [], f"Nav2 ยังไม่ได้นำทางด้วยแผนที่ (โหมดตอนนี้: {now}) ต้องเปิดโหมดนำทางพร้อมแผนที่จากเว็บก่อน"
+    pl = R.places()
+    if pl is None or not pl[0]:
+        return None, [], "ยังไม่ได้รับรายชื่อจุดของแผนที่จาก mtrobo_manager (/mtrobo/stations)"
+    return pl[0], place_list(pl[1]), ""
+
+
+def names_of(places) -> str:
+    return ", ".join(f"{p['name']} ({p['label']})" for p in places) or "ไม่มีจุดที่ตั้งชื่อไว้"
+
+
+@server.tool(description=(
+    "List the named places of the map Nav2 is using now (set on the MTRobo web as stations). Each place has name "
+    "(id), label (Thai name), x, y (m, map frame) and yaw_deg. Use go_to with a name or label from this list only; "
+    "never guess coordinates. Read-only."),
+    annotations=ToolAnnotations(readOnlyHint=True))
+async def list_places() -> dict:
+    m, places, why = current_places()
+    if why:
+        return logged("list_places", {}, res(False, why, places=[]))
+    return logged("list_places", {}, res(True, f"แผนที่ {m} มี {len(places)} จุด", map=m, places=places))
+
+
+@server.tool(description=(
+    "Drive to a named place with Nav2 (NavigateToPose): place is a name or label from list_places, exactly. "
+    "Faces the place's saved yaw at the end. Returns when the robot arrives (ok true) or fails, is stopped, or "
+    "times out after 180 s (ok false). If the place does not exist, ok false and result.places lists the places "
+    "there are. Speed limited to 0.2 m/s. Call get_status first."))
+async def go_to(place: str) -> dict:
+    global busy
+    p = {"place": place}
+    if not isinstance(place, str) or not place.strip() or len(place) > 64:
+        return logged("go_to", p, res(False, "place ต้องเป็นชื่อจุดจาก list_places"))
+    m, places, why = current_places()
+    if why:
+        return logged("go_to", p, res(False, why))
+    key = place.strip().casefold()
+    hit = next((x for x in places if x["name"].casefold() == key), None) or \
+        next((x for x in places if x["label"].strip().casefold() == key), None)
+    if hit is None:
+        return logged("go_to", p, res(False, f"ไม่มีจุดชื่อ '{place}' ในแผนที่ {m} จุดที่มี: {names_of(places)}",
+                                       map=m, places=places))
+    why = claim("go_to")
+    if why:
+        return logged("go_to", p, res(False, why))
+    my_stop = stop_seq
+    why = await preflight()
+    if not why and not await asyncio.to_thread(R.nav_client.wait_for_server, timeout_sec=2.0):
+        why = "ไม่พบ Nav2 (/navigate_to_pose) ไม่ตอบ"
+    if not why and stop_seq != my_stop:
+        why = "ถูกสั่งหยุด (stop) ก่อนเริ่มเคลื่อนที่"
+    if why:
+        release()
+        return logged("go_to", p, res(False, why))
+
+    target = (hit["x"], hit["y"], math.radians(hit["yaw_deg"]))
+    t0 = time.monotonic()
+    handle = None
+    status = None
+    ok, why = False, ""
+    try:
+        R.speed_limit(GOTO_MAX_LIN)
+        fut = R.send_nav_goal(*target)
+        while not fut.done():
+            await asyncio.sleep(0.05)
+            if time.monotonic() - t0 > 5.0:
+                break
+        handle = fut.result() if fut.done() else None
+        if handle is None or not handle.accepted:
+            why = "Nav2 ไม่รับเป้าหมาย (อาจยังไม่ได้ตั้งตำแหน่งเริ่มต้นของหุ่นบนแผนที่)"
+            handle = None
+        else:
+            rfut = handle.get_result_async()
+            last_limit = time.monotonic()
+            while True:
+                await asyncio.sleep(0.1)
+                if rfut.done():
+                    status = rfut.result().status
+                    break
+                if stop_seq != my_stop:
+                    why = "ถูกสั่งหยุด (stop)"
+                    break
+                raw = R.raw_age()
+                if raw is None or raw > RAW_MAX_AGE:
+                    why = "ขาดข้อมูลจาก ESP32 ระหว่างนำทาง (micro-ROS agent หรือ ESP32 อาจหลุด) ยกเลิกและหยุดหุ่นแล้ว"
+                    break
+                if time.monotonic() - t0 > GOTO_TIMEOUT:
+                    why = f"หมดเวลา {GOTO_TIMEOUT:.0f} วินาที ยังไปไม่ถึง ยกเลิกและหยุดหุ่นแล้ว"
+                    break
+                if time.monotonic() - last_limit > 1.0:      # again, in case the controller started after us
+                    R.speed_limit(GOTO_MAX_LIN)
+                    last_limit = time.monotonic()
+    finally:
+        if handle is not None and status is None:
+            handle.cancel_goal_async()
+        R.speed_limit(0.0)                                  # back to Nav2's own speeds
+        if status != GoalStatus.STATUS_SUCCEEDED:
+            R.halt()
+            await settle()
+        busy = None
+    pose = R.map_pose()
+    out = {"place": hit["name"], "label": hit["label"], "map": m, "seconds": round(time.monotonic() - t0, 1),
+           "target": {"x": target[0], "y": target[1], "yaw_deg": hit["yaw_deg"]}}
+    if pose is not None:
+        out["distance_m"] = round(math.hypot(pose[0] - target[0], pose[1] - target[1]), 3)
+        out["yaw_error_deg"] = round(math.degrees(rb.wrap(pose[2] - target[2])), 1)
+    if status == GoalStatus.STATUS_SUCCEEDED:
+        ok = True
+        why = f"ถึง {hit['label'] or hit['name']} แล้ว"
+        if "distance_m" in out:
+            why += f" (ห่างจุด {out['distance_m']:.2f} m หันผิด {abs(out['yaw_error_deg']):.0f}°)"
+    elif status is not None and not why:
+        why = {GoalStatus.STATUS_ABORTED: "Nav2 ไปไม่ถึง (หาเส้นทางไม่ได้ หรือติดสิ่งกีดขวาง)",
+               GoalStatus.STATUS_CANCELED: "การนำทางถูกยกเลิก"}.get(status, f"Nav2 จบด้วยสถานะ {status}")
+    return logged("go_to", p, res(ok, why, **out))
 
 
 def main():
