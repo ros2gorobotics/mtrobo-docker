@@ -102,8 +102,9 @@ CHANGE_FRAMES = 2
 STILL_FRAC = 0.01
 SETTLE_S = 1.5
 WAIT_MAX_S = 180.0                  # s
-# go_to watch_signs: sign boards = flat blobs of a board colour (SIGN_BOARDS, HSV), at least SIGN_MIN_AREA of
-# the picture; the biggest SIGN_MAX_BOARDS are cut out, enlarged, made black on white and read with Tesseract
+# go_to watch_signs: places with writing = lines of text found from their edges (any background) plus flat blobs
+# of a board colour (SIGN_BOARDS, HSV, at least SIGN_MIN_AREA of the picture); the biggest SIGN_MAX_BOXES are cut
+# out, enlarged (never shrunk), made black on white and read with Tesseract
 # (Thai + English, in memory through stdin). A sign counts when the same word is read on SIGN_FRAMES reads in a
 # row. Tone and vowel marks are ignored and a near match (SIGN_MATCH) is enough, because OCR often misses them.
 SIGN_BOARDS = [
@@ -114,7 +115,11 @@ SIGN_BOARDS = [
     [((0, 0, 200), (179, 40, 255))],                                         # white
 ]
 SIGN_MIN_AREA = float(env("MTROBO_MCP_SIGN_AREA", "0.004"))
-SIGN_MAX_BOARDS = 3
+SIGN_TEXT_MIN_H = 0.025             # lines of writing lower than this share of the picture height are not read
+SIGN_OCR_H = 120                    # px: smaller lines of writing are enlarged to about this height before OCR
+SIGN_BOARD_H = 200                  # px: whole boards are scaled to this height before OCR
+SIGN_MAX_WIDTH = 1280               # px: bigger pictures are shrunk to this first
+SIGN_MAX_BOXES = 6                  # at most this many places read per picture (~0.1-0.3 s each)
 SIGN_FRAMES = 2
 SIGN_MATCH = 0.75
 SIGN_WORDS_MAX = 5
@@ -780,16 +785,26 @@ def read_signs(data: bytes) -> str:
         return ""
 
 
-def _read_signs(data: bytes) -> str:
-    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-    if img is None:
-        return ""
+def sign_boxes(img):
+    """[(box, is_board)]: places in the picture that may hold sign writing, biggest first: lines of text found from their edges (any
+    background: printed paper on a wall, a white board) plus flat blobs of a board colour (SIGN_BOARDS)"""
     h, w = img.shape[:2]
-    if w > 640:
-        img = cv2.resize(img, (640, round(h * 640 / w)), interpolation=cv2.INTER_AREA)
-        h, w = img.shape[:2]
+    out = []
+    grey = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    grad = cv2.morphologyEx(grey, cv2.MORPH_GRADIENT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    _, edges = cv2.threshold(grad, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    lines = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (max(9, w // 40), 3)))
+    for c in cv2.findContours(lines, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, bw, bh = cv2.boundingRect(c)
+        if bh < SIGN_TEXT_MIN_H * h or bh > h / 3 or bw < 1.2 * bh or bw > 0.9 * w:
+            continue
+        density = cv2.countNonZero(edges[y:y + bh, x:x + bw]) / float(bw * bh)
+        if not 0.15 <= density <= 0.8:                                   # writing: many edges, not a solid block
+            continue
+        p = int(bh * 0.4)                                               # room for Thai marks above and below
+        out.append((bw * bh, (max(0, x - p), max(0, y - p), min(w, x + bw + p) - max(0, x - p),
+                              min(h, y + bh + p) - max(0, y - p)), False))
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    boards = []
     for ranges in SIGN_BOARDS:
         m = None
         for lo, hi in ranges:
@@ -798,20 +813,66 @@ def _read_signs(data: bytes) -> str:
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
         for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
             x, y, bw, bh = cv2.boundingRect(c)
-            if not SIGN_MIN_AREA * w * h <= bw * bh <= 0.6 * w * h or not 0.3 <= bw / bh <= 4:
+            if not SIGN_MIN_AREA * w * h <= bw * bh <= 0.3 * w * h or not 0.3 <= bw / bh <= 4:
                 continue
             if cv2.contourArea(cv2.convexHull(c)) < 0.6 * bw * bh:          # boards are filled shapes
                 continue
-            boards.append((bw * bh, (x, y, bw, bh)))
-    texts = []
-    for _, (x, y, bw, bh) in sorted(boards, reverse=True)[:SIGN_MAX_BOARDS]:
-        crop = cv2.cvtColor(img[y:y + bh, x:x + bw], cv2.COLOR_BGR2GRAY)
-        k = 160 / bh
-        crop = cv2.resize(crop, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC)
-        _, bw_img = cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        if np.count_nonzero(bw_img) < bw_img.size / 2:                     # make it dark writing on light
-            bw_img = 255 - bw_img
-        t = ocr(cv2.copyMakeBorder(bw_img, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255))
+            out.append((bw * bh, (x, y, bw, bh), True))
+    return [(b, board) for _, b, board in sorted(out, reverse=True)]
+
+
+def split(grey) -> float:
+    """how well Otsu splits a grey picture into two tones (between-class variance / total variance, 0..1)"""
+    t, _ = cv2.threshold(grey, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    lo, hi = grey[grey <= t], grey[grey > t]
+    var = float(grey.var())
+    if not lo.size or not hi.size or var <= 0:
+        return 0.0
+    return lo.size * hi.size / float(grey.size) ** 2 * (float(hi.mean()) - float(lo.mean())) ** 2 / var
+
+
+def ocr_box(img, box, board: bool) -> str:
+    """read one place: a line of writing is enlarged to about SIGN_OCR_H (never shrunk); a whole board is scaled
+    to SIGN_BOARD_H high (its writing is then a readable size)"""
+    x, y, bw, bh = box
+    part = img[y:y + bh, x:x + bw]
+    # grey, or the darkest channel (white writing on a red / blue / green board): the one that splits best
+    crop = max((cv2.cvtColor(part, cv2.COLOR_BGR2GRAY), part.min(axis=2)), key=split) if board else \
+        cv2.cvtColor(part, cv2.COLOR_BGR2GRAY)
+    k = SIGN_BOARD_H / bh if board else min(4.0, max(1.0, SIGN_OCR_H / bh))
+    if k != 1:
+        crop = cv2.resize(crop, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC if k > 1 else cv2.INTER_AREA)
+    _, bw_img = cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if np.count_nonzero(bw_img) < bw_img.size / 2:                         # make it dark writing on light
+        bw_img = 255 - bw_img
+    return ocr(cv2.copyMakeBorder(bw_img, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255))
+
+
+def overlap(a, b) -> float:
+    """intersection over union of two (x, y, w, h) boxes"""
+    iw = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    ih = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    if iw <= 0 or ih <= 0:
+        return 0.0
+    i = iw * ih
+    return i / float(a[2] * a[3] + b[2] * b[3] - i)
+
+
+def _read_signs(data: bytes) -> str:
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return ""
+    h, w = img.shape[:2]
+    if w > SIGN_MAX_WIDTH:
+        img = cv2.resize(img, (SIGN_MAX_WIDTH, round(h * SIGN_MAX_WIDTH / w)), interpolation=cv2.INTER_AREA)
+    texts, done = [], []
+    for box, board in sign_boxes(img):
+        if len(done) >= SIGN_MAX_BOXES:
+            break
+        if any(overlap(box, d) > 0.9 for d in done):
+            continue                                                    # nearly the same place already read
+        done.append(box)
+        t = ocr_box(img, box, board)
         if t:
             texts.append(t)
     return " | ".join(texts)
