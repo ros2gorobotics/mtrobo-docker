@@ -813,7 +813,7 @@ def sign_boxes(img):
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
         for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
             x, y, bw, bh = cv2.boundingRect(c)
-            if not SIGN_MIN_AREA * w * h <= bw * bh <= 0.3 * w * h or not 0.3 <= bw / bh <= 4:
+            if not SIGN_MIN_AREA * w * h <= bw * bh <= 0.7 * w * h or not 0.3 <= bw / bh <= 4:
                 continue
             if cv2.contourArea(cv2.convexHull(c)) < 0.6 * bw * bh:          # boards are filled shapes
                 continue
@@ -831,9 +831,34 @@ def split(grey) -> float:
     return lo.size * hi.size / float(grey.size) ** 2 * (float(hi.mean()) - float(lo.mean())) ** 2 / var
 
 
+def level(bw_img):
+    """black writing on white -> [the same turned so its line of letters is level, and that upside down]; letters
+    = dark blobs of a sensible size not touching the edge. [bw_img] if there are not two letters to go by."""
+    h, w = bw_img.shape[:2]
+    n, labels, stats, cent = cv2.connectedComponentsWithStats(255 - bw_img)
+    keep = [i for i in range(1, n)
+            if 0.08 * h <= max(stats[i][2], stats[i][3]) <= 0.7 * h and stats[i][4] >= 20
+            and stats[i][0] > 0 and stats[i][1] > 0 and stats[i][0] + stats[i][2] < w and stats[i][1] + stats[i][3] < h]
+    if len(keep) < 2:
+        return [bw_img]
+    pts = [cent[i] for i in keep]
+    small = [i for i in range(1, n) if stats[i][4] >= 4 and max(stats[i][2], stats[i][3]) < 0.08 * h]
+    letters = np.isin(labels, keep + small)       # the letters and their marks only: no ring, edge or corners
+    bw_img = np.where(letters, 0, 255).astype(np.uint8)
+    vx, vy = cv2.fitLine(np.array(pts, np.float32), cv2.DIST_L2, 0, 0.01, 0.01)[:2].ravel()
+    angle = math.degrees(math.atan2(float(vy), float(vx)))
+    side = int(math.hypot(w, h)) + 4                                   # room so nothing is cut when turned
+    big = cv2.copyMakeBorder(bw_img, (side - h) // 2, side - h - (side - h) // 2, (side - w) // 2,
+                             side - w - (side - w) // 2, cv2.BORDER_CONSTANT, value=255)
+    out = big if abs(angle) < 2 else cv2.warpAffine(big, cv2.getRotationMatrix2D((side / 2, side / 2), angle, 1.0),
+                                                     (side, side), flags=cv2.INTER_NEAREST, borderValue=255)
+    return [out, cv2.rotate(out, cv2.ROTATE_180)]
+
+
 def ocr_box(img, box, board: bool) -> str:
     """read one place: a line of writing is enlarged to about SIGN_OCR_H (never shrunk); a whole board is scaled
-    to SIGN_BOARD_H high (its writing is then a readable size)"""
+    to SIGN_BOARD_H high (its writing is then a readable size), its writing levelled and also read upside down
+    (camera mounted turned, sign held tilted)"""
     x, y, bw, bh = box
     part = img[y:y + bh, x:x + bw]
     # grey, or the darkest channel (white writing on a red / blue / green board): the one that splits best
@@ -845,7 +870,12 @@ def ocr_box(img, box, board: bool) -> str:
     _, bw_img = cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     if np.count_nonzero(bw_img) < bw_img.size / 2:                         # make it dark writing on light
         bw_img = 255 - bw_img
-    return ocr(cv2.copyMakeBorder(bw_img, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255))
+    texts = []
+    for im in (level(bw_img) if board else [bw_img]):
+        t = ocr(cv2.copyMakeBorder(im, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255))
+        if t:
+            texts.append(t)
+    return " / ".join(texts)
 
 
 def overlap(a, b) -> float:
