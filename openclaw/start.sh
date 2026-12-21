@@ -6,16 +6,35 @@ HERE=/mtrobo-openclaw
 CFG="$HOME/.openclaw/openclaw.json"
 
 # ยังไม่ onboard (ยังไม่มี token ของ Gateway หรือยังไม่มี key ของ Gemini): ไม่เปิด Gateway บอกวิธีแล้วรอ
-if ! python3 - "$CFG" <<'EOF'
+# - token อยู่ใน openclaw.json
+# - key ของ Gemini: OpenClaw 2026.12.16 เก็บใน ~/.openclaw/state/openclaw.sqlite ไม่อยู่ใน openclaw.json แล้ว
+#   จึงถามจาก `openclaw models auth list` (แสดงแค่ชื่อโปรไฟล์ เช่น "[google/api_key]" ไม่แสดง key)
+#   และยังรับ auth.profiles ใน openclaw.json แบบรุ่นเก่า (VM robot1) ด้วย
+has_token() {
+    python3 - "$CFG" <<'EOF'
 import json, sys
 try:
     c = json.load(open(sys.argv[1]))
 except Exception:
     sys.exit(1)
-token = c.get("gateway", {}).get("auth", {}).get("token")
-google = any(p.get("provider") == "google" for p in c.get("auth", {}).get("profiles", {}).values())
-sys.exit(0 if token and google else 1)
+sys.exit(0 if c.get("gateway", {}).get("auth", {}).get("token") else 1)
 EOF
+}
+has_gemini() {
+    if openclaw models auth list 2>/dev/null | grep -q '\[google/'; then
+        return 0
+    fi
+    python3 - "$CFG" <<'EOF'
+import json, sys
+try:
+    c = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+profiles = c.get("auth", {}).get("profiles", {}).values()
+sys.exit(0 if any(p.get("provider") == "google" for p in profiles) else 1)
+EOF
+}
+if ! { has_token && has_gemini; }
 then
     echo "OpenClaw ยังไม่ได้ onboard (ยังไม่มี token ของ Gateway หรือ Gemini API key)"
     echo "รันบนเครื่องนี้ครั้งเดียว แล้วใส่ key เอง:"
