@@ -4,10 +4,12 @@ Reads   /odom (nav_msgs/Odometry, EKF: distance and heading), /odom/unfiltered (
         robot link alive? the EKF keeps publishing /odom at 20 Hz after the micro-ROS agent stops), /battery (sensor_msgs/BatteryState, ESP32), /mtrobo/mode (std_msgs/String JSON,
         mtrobo_manager), the Nav2 action status topics, /camera/image/compressed (sensor_msgs/CompressedImage, the
         phone camera: only the latest picture is kept, in memory, never on disk), /scan (sensor_msgs/LaserScan:
-        follow_object will not drive into what the lidar sees), and
+        follow_object will not drive into what the lidar sees), /mtrobo/stations (std_msgs/String JSON, latched,
+        mtrobo_manager: the named places of the map Nav2 runs), TF map -> base_footprint, and
         GET http://127.0.0.1:<status port>/status (status_server).
 Writes  /cmd_vel (geometry_msgs/Twist) while a move / turn runs and on stop; Nav2 cancel-all requests on stop;
-        /mtrobo/route/cancel on stop.
+        /mtrobo/route/cancel on stop; a NavigateToPose goal on go_to, and /speed_limit (nav2_msgs/SpeedLimit)
+        while go_to runs.
 Nothing else: no shell, no files, no parameters.
 """
 import json
@@ -20,9 +22,14 @@ import urllib.request
 import rclpy
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import PoseStamped, Twist
+from nav2_msgs.action import NavigateToPose
+from nav2_msgs.msg import SpeedLimit
 from nav_msgs.msg import Odometry
+from rclpy.action import ActionClient
 from rclpy.node import Node
+from rclpy.time import Time
+from tf2_ros import Buffer, TransformException, TransformListener
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import BatteryState, CompressedImage, LaserScan
 from std_msgs.msg import String
@@ -59,6 +66,9 @@ class Robot(Node):
         self.image = None         # (monotonic time, header stamp s, format, bytes): the latest camera picture, RAM only
         self.image_seq = 0        # counts pictures, so a control loop can tell a new one from the one it has seen
         self.scan = None          # (monotonic time, LaserScan)
+        self.stations = None      # (map name, [station dict]) from /mtrobo/stations; map "" = Nav2 not running
+        self.map_frame = env("MTROBO_MCP_MAP_FRAME", "map")
+        self.base_frame = env("MTROBO_MCP_BASE_FRAME", "base_footprint")
         # lidar angle 0 = robot front (URDF laser_pose: yaw 0; roll pi only mirrors left/right, and the sectors
         # used here are symmetric about the front and the back). Set if a lidar is mounted turned.
         self.scan_yaw = math.radians(float(env("MTROBO_MCP_SCAN_YAW_DEG", "0")))
@@ -76,6 +86,11 @@ class Robot(Node):
         self.create_subscription(LaserScan, env("MTROBO_MCP_SCAN", "/scan"), self.on_scan, qos_profile_sensor_data)
         status_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(String, "/mtrobo/stations", self.on_stations, status_qos)
+        self.nav_client = ActionClient(self, NavigateToPose, "/navigate_to_pose")
+        self.speed_pub = self.create_publisher(SpeedLimit, env("MTROBO_MCP_SPEED_LIMIT", "/speed_limit"), 10)
+        self.tf_buf = Buffer()
+        self.tf_listener = TransformListener(self.tf_buf, self)
         self.cancel_clients = {}
         for a in NAV_ACTIONS:
             self.create_subscription(GoalStatusArray, f"{a}/_action/status",
@@ -105,6 +120,15 @@ class Robot(Node):
     def on_scan(self, m: LaserScan):
         with self.lock:
             self.scan = (time.monotonic(), m)
+
+    def on_stations(self, m: String):
+        try:
+            d = json.loads(m.data)
+        except ValueError:
+            return
+        if isinstance(d, dict) and isinstance(d.get("stations", []), list):
+            with self.lock:
+                self.stations = (str(d.get("map") or ""), [x for x in d.get("stations", []) if isinstance(x, dict)])
 
     def on_mode(self, m: String):
         try:
@@ -161,6 +185,37 @@ class Robot(Node):
                 near = min(near, r)
             a += m.angle_increment
         return time.monotonic() - t, near
+
+    def places(self):
+        """(map, [station dict]) of the map Nav2 runs, as mtrobo_manager last published it, or None"""
+        with self.lock:
+            return self.stations
+
+    def map_pose(self):
+        """(x, y, yaw) of the robot in the map frame from TF, or None"""
+        try:
+            t = self.tf_buf.lookup_transform(self.map_frame, self.base_frame, Time())
+        except TransformException:
+            return None
+        tr = t.transform
+        return tr.translation.x, tr.translation.y, yaw_of(tr.rotation)
+
+    def send_nav_goal(self, x: float, y: float, yaw: float):
+        """send NavigateToPose; returns the rclpy future of the goal handle"""
+        g = NavigateToPose.Goal()
+        g.pose = PoseStamped()
+        g.pose.header.frame_id = self.map_frame
+        g.pose.header.stamp = self.get_clock().now().to_msg()
+        g.pose.pose.position.x, g.pose.pose.position.y = float(x), float(y)
+        g.pose.pose.orientation.z, g.pose.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        return self.nav_client.send_goal_async(g)
+
+    def speed_limit(self, v: float):
+        """Nav2 controller speed limit in m/s; 0 = no limit (back to the configured speeds)"""
+        m = SpeedLimit()
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.percentage, m.speed_limit = False, float(v)
+        self.speed_pub.publish(m)
 
     def nav_goal_active(self) -> bool:
         with self.lock:

@@ -102,6 +102,7 @@ Settings → Network & internet → Wi-Fi → คลิกชื่อ Wi-Fi →
 | UDP 9999 | ข้อมูล lidar จากหุ่น |
 | TCP 9090 | rosbridge สำหรับหน้าเว็บ MTRobo |
 | TCP 3000 | หน้าเว็บ MTRobo (เปิดจากมือถือ) |
+| TCP 18789 | WebChat ของ OpenClaw (เฉพาะเมื่อเปิด profile `llm` และให้เครื่องอื่นใน LAN ใช้ ดูหัวข้อ "OpenClaw ใน Docker") |
 
 ---
 
@@ -265,7 +266,7 @@ ros2 run tf2_ros tf2_echo base_link camera_link
 ## LLM agent (MCP) (ไม่บังคับ, ทดลอง)
 
 ให้ LLM agent ที่รองรับ MCP (เช่น OpenClaw) สั่งหุ่นได้ผ่าน **http://&lt;IP&gt;:8000/mcp** (MCP streamable-http)
-เครื่องมือตอนนี้มี `move`, `turn`, `stop`, `get_status` (ใบงาน 2026-12-20 ข้อ ①) `capture_image` (ข้อ ④ ส่วนแรก) และ `find_object` / `follow_object` (ติดตามวัตถุตามสี) รูปแบบผลลัพธ์ยังเป็นร่าง
+เครื่องมือตอนนี้มี `move`, `turn`, `stop`, `get_status` (ใบงาน 2026-12-20 ข้อ ①) `capture_image` (ข้อ ④ ส่วนแรก) `find_object` / `follow_object` (ติดตามวัตถุตามสี) `list_places` / `go_to` / `return_to_start` (ข้อ ② นำทางไปจุดที่ตั้งชื่อ ดูป้ายระหว่างทาง และกลับจุดเริ่มต้น) และ `wait_for_change` (รอสัญญาณหน้ากล้อง) รูปแบบผลลัพธ์ยังเป็นร่าง
 
 | เครื่องมือ | พารามิเตอร์ | ทำอะไร |
 |---|---|---|
@@ -276,6 +277,10 @@ ros2 run tf2_ros tf2_echo base_link camera_link
 | `capture_image` | – | ภาพล่าสุดจากกล้องมือถือ (`/camera/image/compressed`) ส่งกลับเป็นภาพ JPEG ให้ LLM ดูได้ทันที ด้านยาวไม่เกิน 1024 px พร้อม `image_time` (UTC), `width`, `height` ภาพต้องใหม่กว่า 2 วินาที ถ้าไม่มีภาพตอบ `ok:false "ไม่มีภาพจากกล้อง"` |
 | `find_object` | `color` | หาวัตถุสี `red` / `orange` / `yellow` / `green` / `blue` ในภาพล่าสุด บอกว่าเห็นไหม อยู่ซ้าย ขวา หรือตรงหน้า (`x` −0.5..0.5) และขนาด (`width` ยิ่งมากยิ่งใกล้) ไม่ขยับหุ่น |
 | `follow_object` | `color`, `duration_s` 5..120 (ค่าเริ่มต้น 30) | ติดตามวัตถุสีนั้น: เลี้ยวซ้าย/ขวาให้วัตถุอยู่กลางภาพ เดินหน้าเมื่อวัตถุไกล ถอยหลังเมื่อใกล้เกิน (รักษาให้วัตถุกว้างประมาณ 25% ของภาพ) จบ `ok:true` เมื่อครบเวลา จบ `ok:false` เมื่อมองไม่เห็นวัตถุ 1.5 วินาที กล้องหรือ odometry หยุด หรือสั่ง `stop` |
+| `list_places` | – | รายชื่อจุดของแผนที่ที่ Nav2 ใช้อยู่ `[{name, label, x, y, yaw_deg}]` มาจาก **จุดหมาย (stations)** ที่ตั้งในหน้าเว็บ MTRobo (`name` = id ของจุด, `label` = ชื่อภาษาไทย) |
+| `go_to` | `place` (name หรือ label จาก `list_places`), `watch_signs` (ไม่บังคับ: คำบนป้ายที่ต้องเฝ้าดู ไม่เกิน 5 คำ) | นำทางด้วย Nav2 (NavigateToPose) ไปยังจุดนั้นและหันหน้าตาม yaw ที่บันทึกไว้ หมดเวลา 180 วินาที ถ้าไม่มีจุดชื่อนั้น ตอบ `ok:false` พร้อมรายชื่อจุดที่มี ผลลัพธ์บอกระยะที่ห่างจากจุด (`distance_m`) และมุมที่หันผิด (`yaw_error_deg`) ถ้าส่ง `watch_signs` หุ่นจะอ่านป้ายจากกล้องระหว่างทาง (หาแผ่นป้ายสีแดง เหลือง น้ำเงิน เขียว ขาว แล้วอ่านด้วย Tesseract ภาษาไทย + อังกฤษ ไม่ต้องตรงทุกสระวรรณยุกต์) อ่านเจอคำเดียวกัน 2 ครั้งติด หุ่นหยุดทันทีและตอบ `ok:false`, `sign_seen:true`, `sign_word`, `sign_text` พร้อมภาพ ให้ LLM ตรวจภาพและทำตามที่ครูสั่งไว้สำหรับป้ายนั้น |
+| `return_to_start` | ไม่มี | นำทางด้วย Nav2 กลับไปจุดที่ `go_to` ครั้งล่าสุดเริ่มออกเดิน (กลับรถเองถ้าจำเป็น) และหันหน้าตามตอนเริ่ม ความเร็ว 0.2 m/s ใช้หลังเจอป้ายที่ครูสั่งให้กลับ |
+| `wait_for_change` | `timeout_s` 5..180 (ค่าเริ่มต้น 60) | หุ่นยืนนิ่งแล้วเฝ้ากล้องเอง (ประมาณ 5 ภาพต่อวินาที) จนมีอะไรใหม่โผล่หน้ากล้อง เช่น คนชูมือหรือชูป้าย แล้วส่งภาพนั้นกลับให้ LLM ตรวจว่าใช่สัญญาณที่รอหรือไม่ (ถ้าไม่ใช่ LLM เรียกซ้ำได้) ครบเวลาแล้วไม่มีอะไรเปลี่ยน ตอบ `changed:false` ระหว่างรอสั่งหุ่นเคลื่อนที่ไม่ได้ `stop` ใช้ได้ตลอด |
 
 ทุกเครื่องมือตอบ `{"ok": true/false, "result": {...}, "reason": "ข้อความภาษาไทย"}`
 
@@ -290,6 +295,9 @@ ros2 run tf2_ros tf2_echo base_link camera_link
   ใกล้กว่า 0.35 m ด้านหน้า / 0.40 m ด้านหลัง (วัดจากไลดาร์ ±30°) แต่ยังหมุนตามได้ ถ้าไม่มีข้อมูลไลดาร์จะหมุนตามได้อย่างเดียว
   ภาพจากกล้องค้างเกิน 0.6 วินาทีจะหยุดรอ ไม่วิ่งต่อด้วยคำสั่งเก่า ปรับระยะได้ด้วย env `MTROBO_MCP_FOLLOW_FRONT_STOP`, `MTROBO_MCP_FOLLOW_REAR_STOP`, `MTROBO_MCP_FOLLOW_WIDTH`
   (และ `MTROBO_MCP_SCAN_YAW_DEG` ถ้าไลดาร์ติดหมุนไปจากด้านหน้าหุ่น)
+- การอ่านป้ายของ `go_to` ทำในหน่วยความจำ (ส่งภาพเข้า Tesseract ทาง stdin) ไม่บันทึกภาพลงดิสก์ หุ่นหยุดหลังเห็นป้ายประมาณ 1–4 วินาที (เดินต่อได้ราว 0.2–0.8 m ที่ 0.2 m/s) ป้ายต้องมีตัวหนังสือใหญ่พอ (ในการทดสอบ ป้ายกว้างอย่างน้อยราว 1/10 ของภาพ) และ LLM ต้องตรวจภาพก่อนทำตามป้ายทุกครั้ง ถ้ากล้องหยุดส่งภาพระหว่างเฝ้าดูป้าย หุ่นหยุด
+- `go_to` จำกัดความเร็วของ Nav2 ไว้ที่ 0.2 m/s (ส่ง `/speed_limit` ระหว่างนำทาง แล้วคืนค่าเดิมเมื่อจบ ระหว่างนั้นจะทับ Speed zone ของแผนที่ แต่ Keepout zone ยังใช้ได้)
+  และยกเลิกการนำทางเมื่อสั่ง `stop`, หมดเวลา หรือข้อมูลจาก ESP32 หาย ใช้ได้เฉพาะเมื่อเปิดโหมดนำทาง (nav) พร้อมแผนที่จากเว็บ และตั้งตำแหน่งเริ่มต้นของหุ่นแล้ว
 - `capture_image` เก็บแค่ภาพล่าสุดไว้ในหน่วยความจำ **ไม่บันทึกภาพลงดิสก์** (อาจมีนักเรียนในภาพ) และ log บันทึกแค่เวลาและขนาดภาพ ไม่บันทึกตัวภาพ
 
 **เปิดใช้งาน:** เพิ่มใน `.env`
@@ -321,16 +329,92 @@ MTROBO_MCP_BIND=127.0.0.1         # agent อยู่บนเครื่อ�
 docker logs mtrobo_mcp                           # ต้องมี "MCP on :8000/mcp"
 npx @modelcontextprotocol/inspector              # Transport: Streamable HTTP, URL: http://127.0.0.1:8000/mcp
 ```
-ใน Inspector ต้องเห็นเครื่องมือครบ 7 ตัว ลอง `get_status` ก่อน แล้วค่อยลอง `move` ระยะสั้นๆ โดยยกล้อหรือวางหุ่นในที่โล่ง
+ใน Inspector ต้องเห็นเครื่องมือครบ 11 ตัว ลอง `get_status` ก่อน แล้วค่อยลอง `move` ระยะสั้นๆ โดยยกล้อหรือวางหุ่นในที่โล่ง
 log ของทุกคำสั่ง (เวลา, เครื่องมือ, พารามิเตอร์, ผลลัพธ์) อยู่ใน `docker logs mtrobo_mcp`
 
 ทดสอบโดยไม่ใช้หุ่นได้ด้วย `mtrobo_mcp/dev/fake_base.py` (จำลอง `/cmd_vel` → `/odom`) และ `mtrobo_mcp/dev/fake_camera.py`
-(ส่งภาพทดสอบเข้า `/camera/image/compressed` ใช้ทดสอบเท่านั้น ไม่ได้อยู่ใน image ใช้ `--world` จำลองลูกบอลสีแดงกับไลดาร์ให้ทดสอบ `follow_object`) ดูวิธีใช้ในหัวไฟล์
+(ส่งภาพทดสอบเข้า `/camera/image/compressed` ใช้ทดสอบเท่านั้น ไม่ได้อยู่ใน image ใช้ `--world` จำลองลูกบอลสีแดงกับไลดาร์ให้ทดสอบ `follow_object`) และ `mtrobo_mcp/dev/fake_nav.py` (จำลอง Nav2 + จุดหมาย ให้ทดสอบ `go_to` ส่วนป้ายระหว่างทางใช้ไฟล์ `/tmp/fake_sign` ของ fake_camera) ดูวิธีใช้ในหัวไฟล์
 
 > 💡 **OpenClaw:** ต้องปิด Code Mode (`openclaw config set tools.codeMode false --json`) ไม่อย่างนั้นบางโมเดล (เช่น Gemini flash-lite)
 > จะเรียกเครื่องมือผ่าน `exec` ซึ่งส่งต่อได้แค่ JSON ภาพจาก `capture_image` จะหายไป และโมเดลจะ**เดาภาพเอง**โดยไม่ได้เห็นภาพจริง
 
-### ติดตั้ง OpenClaw + WebChat (ใบงานข้อ ③ ขั้นแรก, ยังไม่ต่อ LINE)
+### OpenClaw ใน Docker (แนะนำ: ไม่ต้องเปิด VM)
+
+รัน OpenClaw Gateway + WebChat (Gemini) เป็น container `mtrobo_openclaw` บนเครื่อง Windows เครื่องเดียวกับหุ่น
+ใช้ image ทางการ `ghcr.io/openclaw/openclaw:2026.12.16` (ล็อกเวอร์ชันไว้) และใช้เครือข่ายเดียวกับ container `mtrobo`
+จึงคุยกับ MCP ที่ `127.0.0.1:8000` ได้เลย **ไม่ต้องเปิดพอร์ต 8000 ให้ LAN** (`MTROBO_MCP_BIND=127.0.0.1` ได้)
+
+- ค่าที่ใช้ (โมเดล `google/gemini-3.5-flash-lite`, Code Mode ปิด, ใช้ได้แค่เครื่องมือของหุ่น ไม่มี shell / ไฟล์ / เว็บ, MCP รอได้ 200 วินาที)
+  อยู่ในไฟล์ [`openclaw/mtrobo.json5`](openclaw/mtrobo.json5) ใส่ทับทุกครั้งที่ container เริ่ม
+- คำสั่งเรื่องหุ่น ([`mtrobo_mcp/openclaw/AGENTS-mtrobo.md`](mtrobo_mcp/openclaw/AGENTS-mtrobo.md)) ถูกคัดลอกลง `AGENTS.md` ของ OpenClaw ทุกครั้งที่เริ่ม
+- Gemini API key, token ของ Gateway และประวัติแชท อยู่ใน Docker volume `openclaw_state` เท่านั้น **ไม่อยู่ใน git และไม่อยู่ในโฟลเดอร์นี้**
+- ไม่ mount `docker.sock` และไม่เปิด sandbox
+
+**1. เปิดใน `.env`**
+```
+COMPOSE_PROFILES=mcp,llm
+MTROBO_MCP_BIND=127.0.0.1
+OPENCLAW_BIND=0.0.0.0         # 0.0.0.0 = เครื่องนี้ + LAN, 127.0.0.1 = เครื่องนี้เท่านั้น
+```
+
+**2. ดาวน์โหลด image แล้วเปิด** (ครั้งแรกโหลดประมาณ 700 MB)
+```powershell
+git pull
+docker compose pull openclaw
+docker compose up -d
+```
+`mtrobo` จะถูกสร้างใหม่หนึ่งครั้ง (เพิ่มพอร์ต 18789) container อื่นที่ใช้เครือข่ายของ `mtrobo` จะถูกสร้างใหม่ตามไปด้วย
+
+**3. onboard ครั้งเดียว: ใส่ Gemini API key เอง**
+```powershell
+docker compose run --rm -it openclaw openclaw onboard --auth-choice gemini-api-key --mode local --gateway-bind lan --gateway-port 18789 --gateway-auth token --skip-daemon --skip-channels --skip-search --skip-skills --skip-health --skip-ui --tui
+docker compose up -d openclaw
+```
+ตอบคำถามความปลอดภัยแล้ววาง key ตอนที่ถามเท่านั้น (ห้ามใส่ key ในคำสั่ง, `.env`, git, README หรือแชท)
+ก่อน onboard `docker logs mtrobo_openclaw` จะขึ้น "OpenClaw ยังไม่ได้ onboard" ทุก 1 นาที เป็นเรื่องปกติ
+
+**4. เปิด WebChat**
+- บนเครื่อง Windows: `http://localhost:18789` ใส่ token จากคำสั่งนี้ (token เป็นความลับ ห้ามส่งในแชท)
+  ```powershell
+  docker exec mtrobo_openclaw openclaw gateway auth-token --show
+  ```
+- เครื่องอื่น / มือถือใน LAN: `http://<IP เครื่อง Windows>:18789` กด **Pair this browser** หน้าเว็บจะแสดงรหัส เช่น `ABCD-EFGH`
+  แล้วอนุมัติบนเครื่อง Windows (อนุมัติเฉพาะรหัสที่ตัวเองขอและเห็นบนหน้าจอเท่านั้น)
+  ```powershell
+  docker exec -it mtrobo_openclaw openclaw pair ABCD-EFGH
+  ```
+  เปิด Firewall พอร์ต 18789 เฉพาะเครือข่าย Private (PowerShell แบบ Administrator):
+  ```powershell
+  New-NetFirewallRule -DisplayName "MTRobo WebChat" -Direction Inbound -Protocol TCP -LocalPort 18789 -Action Allow -Profile Private,Domain
+  ```
+
+> ⚠️ **ห้ามเปิดพอร์ต 18789 ออกอินเทอร์เน็ต** (ห้าม port forward ที่ router, ห้ามทำ tunnel) ใครเข้า WebChat ได้ก็สั่งหุ่นได้
+
+**5. ทดสอบ** (ไม่ขยับหุ่น)
+```powershell
+docker exec mtrobo_openclaw openclaw agent --agent main -m "สถานะหุ่นตอนนี้เป็นอย่างไร (ยังไม่ต้องเคลื่อนที่)"
+```
+
+แล้วลองใน WebChat ส่วนการสั่งให้หุ่นเคลื่อนที่ ให้ลองเมื่อวางหุ่นในที่โล่งแล้วเท่านั้น
+(`openclaw mcp probe` ใช้ไม่ได้ขณะ Gateway ทำงาน ให้ทดสอบด้วยคำสั่ง agent ข้างบนแทน)
+
+เมื่อใช้ใน Docker ได้แล้ว ปิด VM ได้เลย ถ้ายังเปิด OpenClaw บน VM ไว้ด้วย ทั้งสองตัวจะสั่งหุ่นตัวเดียวกันได้ (คำสั่งเคลื่อนที่ทำได้ทีละคำสั่ง)
+
+**อัปเดต / ดูแล**
+| ทำอะไร | คำสั่ง |
+|---|---|
+| อัปเดตคำสั่งหุ่นหรือค่าใน `openclaw/` หลัง `git pull` | `docker compose up -d --force-recreate openclaw` |
+| เพิ่มหรือแก้เครื่องมือใน MCP (build `mcp` ใหม่) | `docker compose up -d --build mcp` แล้ว `docker restart mtrobo_openclaw` (แค่ `openclaw mcp reload` ไม่พอ Gemini จะยังเห็นรายการเครื่องมือเก่า) |
+| ดู log | `docker logs --since 30m mtrobo_openclaw` |
+| เปลี่ยน key | รันคำสั่ง onboard ในข้อ 3 ใหม่ จะขึ้น `Replacement credential saved but inactive` ให้รันคำสั่ง `openclaw models auth activate ...` ที่มันพิมพ์ออกมา โดยใส่ `docker exec -it mtrobo_openclaw` ข้างหน้า (ไม่ activate = ยังใช้ key เก่า) |
+| รีสตาร์ท `mtrobo` | `docker compose up -d` (สร้าง `mtrobo_mcp` และ `mtrobo_openclaw` ใหม่ให้ด้วย) |
+
+> 🗑️ `docker compose down -v` **ลบ volume `openclaw_state`** (key, token, ประวัติแชท) ต้อง onboard ใหม่ ใช้ `docker compose down` (ไม่มี `-v`) ตามปกติ
+
+### ติดตั้ง OpenClaw + WebChat บน VM / เครื่อง Linux แยก (แบบเดิม, ใบงานข้อ ③ ขั้นแรก, ยังไม่ต่อ LINE)
+
+ใช้เมื่อไม่อยากรัน OpenClaw ใน Docker ถ้าใช้หัวข้อ "OpenClaw ใน Docker" ข้างบนแล้ว ข้ามหัวข้อนี้ได้
+
 
 ทดสอบแล้วกับ OpenClaw 2026.12.16 บน Linux (VM `robot1` ใน VMware) ที่อยู่ LAN เดียวกับเครื่องที่รัน container `mtrobo`
 ใช้ Gemini ผ่าน API key
@@ -367,9 +451,9 @@ openclaw config validate
 เครื่องนั้นต้องตั้ง `MTROBO_MCP_BIND` เป็น IP ของตัวเองใน LAN และเปิด Firewall พอร์ต 8000 เฉพาะเครือข่าย Private (ดูหัวข้อด้านบน)
 ```bash
 systemctl --user stop openclaw-gateway             # คำสั่ง add / probe ต้องหยุด Gateway ก่อน
-openclaw mcp add mtrobo --url http://192.168.1.175:8000/mcp --transport streamable-http --timeout 45
+openclaw mcp add mtrobo --url http://192.168.1.175:8000/mcp --transport streamable-http --timeout 200
 openclaw mcp doctor mtrobo --probe                 # ต้องได้ "mtrobo: ok"
-openclaw mcp probe mtrobo                          # ต้องเห็น "7 tools"
+openclaw mcp probe mtrobo                          # ต้องเห็น "11 tools"
 openclaw mcp configure mtrobo --approval prompt
 systemctl --user start openclaw-gateway
 ```
